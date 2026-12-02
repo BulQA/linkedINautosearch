@@ -145,6 +145,40 @@ DEFAULT_LOCATORS = {
             "time",
         ],
     },
+
+    # ---- Рассылка HR (message_sender.py). Watchdog эти ключи не проверяет. ----
+    "message_button": {
+        "by": "xpath",
+        "active": "//main//button[contains(@aria-label,'Message') or contains(@aria-label,'Сообщение')]",
+
+        "candidates": [
+            "//main//button[contains(@aria-label,'Message') or contains(@aria-label,'Сообщение')]",
+            "//main//button[contains(@aria-label,'შეტყობინება')]",
+            "//main//button[.//span[normalize-space()='Message']]",
+            "//main//button[.//span[normalize-space()='Сообщение']]",
+        ],
+    },
+
+    "message_box": {
+        "by": "css",
+        "active": "div.msg-form__contenteditable[contenteditable='true']",
+
+        "candidates": [
+            "div.msg-form__contenteditable[contenteditable='true']",
+            "div[role='textbox'][contenteditable='true']",
+        ],
+    },
+
+    "message_send": {
+        "by": "css",
+        "active": "button.msg-form__send-button",
+
+        "candidates": [
+            "button.msg-form__send-button",
+            "button.msg-form__send-btn",
+            "form.msg-form button[type='submit']",
+        ],
+    },
 }
 
 

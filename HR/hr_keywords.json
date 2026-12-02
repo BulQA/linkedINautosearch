@@ -1,0 +1,35 @@
+{
+  "surname_suffixes": {
+    "strong": {
+      "latin": ["dze", "shvili", "svili"],
+      "georgian": ["ძე", "შვილი", "ია", "უა", "ავა", "აია", "ანი", "იანი", "ური", "ელი"],
+      "cyrillic": ["дзе", "швили"]
+    },
+    "weak": {
+      "latin": ["ia", "ua", "ava", "aia", "ani", "iani", "uri", "eli"],
+      "cyrillic": ["ия", "уа", "ава", "аия", "ани", "ури", "ели"]
+    }
+  },
+
+  "georgia_location_hints": [
+    "georgia", "tbilisi", "batumi", "kutaisi", "rustavi",
+    "საქართველო", "თბილისი", "ბათუმი", "ქუთაისი", "რუსთავი",
+    "грузия", "тбилиси", "батуми", "кутаиси", "рустави"
+  ],
+
+  "hr_title_keywords": {
+    "latin": [
+      "hr", "human resources", "recruit", "talent", "headhunt", "sourcer",
+      "people operations", "people & culture", "people and culture",
+      "head of people", "personnel", "staffing"
+    ],
+    "georgian": [
+      "ადამიანური რესურს", "რეკრუტ", "პერსონალ", "კადრ", "ჰრ", "ტალანტ"
+    ],
+    "cyrillic": [
+      "эйчар", "рекрутер", "рекрутинг", "подбор персонала",
+      "менеджер по персоналу", "управление персоналом", "кадр",
+      "человеческ", "талант"
+    ]
+  }
+}

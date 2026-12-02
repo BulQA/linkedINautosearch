@@ -2,9 +2,9 @@ import time
 
 from telebot import types
 
-from bot_shared import remember_main_menu
+from core.bot_shared import remember_main_menu
 
-from db import (
+from core.db import (
     clear_site_data,
     cleanup_archive,
     get_archive_vacancies,

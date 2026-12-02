@@ -1,7 +1,8 @@
 import os
 from cryptography.fernet import Fernet
 
-KEY_FILE = "secret.key"
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+KEY_FILE = os.path.join(PROJECT_ROOT, "secret.key")
 
 
 def load_or_create_key():

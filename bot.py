@@ -9,14 +9,14 @@ from dotenv import load_dotenv
 
 from telebot import TeleBot, types
 
-from bot_shared import (
+from core.bot_shared import (
     AUTO_SEARCH_INTERVAL,
     remember_main_menu,
     get_main_menu,
     all_main_menu_tg_ids,
 )
 
-from callbacks import (
+from core.callbacks import (
     register_archive_jobs_callback,
     register_auto_search_callbacks,
     register_delete_callbacks,
@@ -29,9 +29,9 @@ from callbacks import (
 # Viewer Engine — единый механизм отображения/навигации по вакансиям,
 # не зависящий от источника данных (архив, свежие, live-поиск и т.д.).
 # См. job_viewer.py.
-from job_viewer import JobViewer
+from vacancies.job_viewer import JobViewer
 
-from db import (
+from core.db import (
     add_sent_links,
     add_site,
     get_fresh_vacancies,
@@ -50,10 +50,13 @@ from db import (
     get_fresh_vacancies_count
 )
 
-from linkedin_auth import auth_site, linkedin_auth_animation
-from linkedin_parser import run_linkedin_job_search
-from locator_watchdog import check_and_fix_locators
-from live_jobs import live_session_manager
+from core.linkedin_auth import auth_site, linkedin_auth_animation
+from HR.hr_filter import HrContactFilter, load_filter_config
+from HR.outreach_callbacks import CB_START as HR_OUTREACH_CALLBACK, register_outreach_callbacks
+from HR.outreach_service import OutreachService
+from core.linkedin_parser import run_linkedin_job_search
+from core.locator_watchdog import check_and_fix_locators
+from vacancies.live_jobs import live_session_manager
 
 # ======================== НАСТРОЙКИ ========================
 
@@ -193,6 +196,14 @@ def build_sites_keyboard(tg_id):
                 if ln_auto else
                 "▶️ Получать уведомеления о вакансиях",
                 callback_data="toggle_auto_linkedin"
+            )
+        )
+
+    if ln_linked:
+        kb.add(
+            types.InlineKeyboardButton(
+                "📨 Рассылка HR",
+                callback_data=HR_OUTREACH_CALLBACK
             )
         )
 
@@ -473,6 +484,14 @@ register_fresh_jobs_callback(bot, job_viewer.open)
 register_archive_jobs_callback(bot, job_viewer.open)
 
 register_latest_jobs_callback(bot, job_viewer.open)
+
+# Рассылка HR использует тот же parsing_lock, что и парсер вакансий:
+# одновременно может работать только один браузер.
+register_outreach_callbacks(
+    bot,
+    OutreachService(HrContactFilter(load_filter_config())),
+    parsing_lock,
+)
 
 
 # ======================== АСИНХРОННЫЙ ПОИСК ВАКАНСИЙ ========================

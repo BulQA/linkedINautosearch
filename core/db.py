@@ -7,9 +7,9 @@ import threading
 
 from tinydb import TinyDB, Query
 from cryptography.fernet import Fernet
-from config import PASSWORD_KEY
+from core.config import PASSWORD_KEY
 
-DB_FILE = "database.json"
+DB_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "database.json")
 
 # ======================== THREAD LOCK ========================
 

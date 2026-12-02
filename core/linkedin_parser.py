@@ -1,31 +1,34 @@
 # ======================== СТАБИЛЬНАЯ ВЕРСИЯ С ИМИТАЦИЕЙ ЧЕЛОВЕКА ========================
 
 import json
+import os
 import random
 import re
 import time
 
 from urllib.parse import quote
 
-from db import (
+from core.config import PROJECT_ROOT
+
+from core.db import (
     get_site,
     set_linked,
     update_cookies,
 )
 
-from driver_utils import (
+from core.driver_utils import (
     check_for_captcha,
     emulate_human_behavior,
     init_driver,
     random_sleep,
 )
 
-from linkedin_auth import (
+from core.linkedin_auth import (
     auth_site,
     login_linkedin,
 )
 
-from locators import (
+from vacancies.locators import (
     JOB_VIEW_URL_TEMPLATE,
     candidate_list,
     extract_job_id_from_componentkey,
@@ -43,7 +46,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 def load_qa_keywords():
     with open(
-            "qa_keywords.json",
+            os.path.join(PROJECT_ROOT, "vacancies", "qa_keywords.json"),
             "r",
             encoding="utf-8"
     ) as f:
@@ -125,7 +128,7 @@ def is_qa_job(title: str) -> bool:
 
 # ======================== ЗАГРУЗКА КОНФИГА ========================
 
-CONFIG_FILE = "position.json"
+CONFIG_FILE = os.path.join(PROJECT_ROOT, "vacancies", "position.json")
 
 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
     SEARCH_CONFIG = json.load(f)
@@ -859,7 +862,7 @@ def run_linkedin_job_search(
 # ======================== ТОЧКА ВХОДА ДЛЯ ТЕСТИРОВАНИЯ ========================
 
 if __name__ == "__main__":
-    from live_jobs import LiveSessionManager
+    from vacancies.live_jobs import LiveSessionManager
 
     print("Запуск парсера в тестовом режиме...")
 

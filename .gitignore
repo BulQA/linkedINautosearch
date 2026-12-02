@@ -1,0 +1,9 @@
+secret.key
+database.json
+__pycache__/
+.venv/
+.idea
+*.iml
+.env
+hash_table.txt
+.key

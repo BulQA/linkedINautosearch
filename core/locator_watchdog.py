@@ -9,10 +9,10 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException
 
-from locators import load_locators, save_locators, candidate_list, set_active
-from driver_utils import init_driver
-from linkedin_parser import apply_cookies, generate_search_urls
-from db import users_table, get_site
+from vacancies.locators import load_locators, save_locators, candidate_list, set_active
+from core.driver_utils import init_driver
+from core.linkedin_parser import apply_cookies, generate_search_urls
+from core.db import users_table, get_site
 
 
 def get_test_search_url():
