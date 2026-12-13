@@ -12,7 +12,7 @@ from core.driver_utils import init_driver
 from HR.hr_filter import HrContactFilter
 from core.linkedin_parser import ensure_authenticated
 from vacancies.locators import load_locators
-from HR.message_sender import MessageSendError, send_message
+from HR.message_sender import MessageSendError, has_existing_conversation, send_message
 from HR.outreach_config import (
     DAILY_MESSAGE_LIMIT,
     MAX_DELAY_BETWEEN_MESSAGES,
@@ -21,8 +21,11 @@ from HR.outreach_config import (
 )
 from HR.outreach_db import (
     STATUS_FAILED,
+    STATUS_CANDIDATE,
+    STATUS_EXISTING_CONVERSATION,
     STATUS_SENT,
     count_sent_since,
+    get_cached_candidates,
     record_outreach,
     was_contacted,
 )
@@ -37,12 +40,15 @@ STOP_BLOCKED = "session_blocked"
 class ScanResult:
     total_connections: int
     candidates: list
+    skipped_existing_conversation: int = 0
+    skipped_previously_processed: int = 0
 
 
 @dataclass
 class CampaignReport:
     sent: int = 0
     failed: int = 0
+    skipped_existing_conversation: int = 0
     deferred_by_daily_limit: int = 0
     stop_reason: Optional[str] = None
 
@@ -65,15 +71,43 @@ class OutreachService:
         return max(0, DAILY_MESSAGE_LIMIT - count_sent_since(tg_id, window_start))
 
     def find_candidates(self, tg_id: int) -> ScanResult:
+        locators = self._locators_loader()
+        # Сначала поднимаем локально сохранённый список и не открываем эти профили заново.
+        candidates = get_cached_candidates(tg_id)
+        cached_urls = {contact.profile_url for contact in candidates}
         with self._browser(tg_id) as driver:
             connections = collect_connections(driver)
+            target_contacts = [contact for contact in connections if self._filter.is_target(contact)]
+            previously_processed = [
+                contact for contact in target_contacts
+                if was_contacted(tg_id, contact.profile_url)
+            ]
+            potential_candidates = [
+                contact for contact in target_contacts
+                if contact not in previously_processed
+                and contact.profile_url not in cached_urls
+            ]
 
-        not_contacted_yet = [
-            contact for contact in connections
-            if self._filter.is_target(contact)
-            and not was_contacted(tg_id, contact.profile_url)
-        ]
-        return ScanResult(len(connections), not_contacted_yet)
+            skipped_existing = 0
+            for contact in potential_candidates:
+                try:
+                    has_history = has_existing_conversation(driver, locators, contact)
+                except MessageSendError as error:
+                    # Ошибка на одном профиле не должна прерывать скан всей сети.
+                    print(f"[OUTREACH] Пропущен {contact.profile_url}: {error}")
+                    record_outreach(tg_id, contact, STATUS_FAILED)
+                    continue
+
+                if has_history:
+                    record_outreach(tg_id, contact, STATUS_EXISTING_CONVERSATION)
+                    skipped_existing += 1
+                else:
+                    record_outreach(tg_id, contact, STATUS_CANDIDATE)
+                    candidates.append(contact)
+
+        return ScanResult(
+            len(connections), candidates, skipped_existing, len(previously_processed)
+        )
 
     def send_campaign(
             self,
@@ -85,16 +119,18 @@ class OutreachService:
     ) -> CampaignReport:
         report = CampaignReport()
         allowed = self.remaining_today(tg_id)
-        batch = candidates[:allowed]
-        report.deferred_by_daily_limit = len(candidates) - len(batch)
-
-        if not batch:
+        if allowed == 0:
+            report.deferred_by_daily_limit = len(candidates)
             return report
 
         locators = self._locators_loader()
 
         with self._browser(tg_id) as driver:
-            for position, contact in enumerate(batch, start=1):
+            for position, contact in enumerate(candidates, start=1):
+                if report.sent >= allowed:
+                    report.deferred_by_daily_limit = len(candidates) - position + 1
+                    break
+
                 if stop_event.is_set():
                     report.stop_reason = STOP_BY_USER
                     break
@@ -108,10 +144,10 @@ class OutreachService:
                 self._count(report, status)
 
                 if on_progress:
-                    on_progress(position, len(batch), contact)
+                    on_progress(position, len(candidates), contact, status)
 
-                is_last = position == len(batch)
-                if not is_last and self._interrupted_during_pause(stop_event):
+                has_more = position < len(candidates) and report.sent < allowed
+                if has_more and self._interrupted_during_pause(stop_event):
                     report.stop_reason = STOP_BY_USER
                     break
 
@@ -121,6 +157,8 @@ class OutreachService:
     def _count(report: CampaignReport, status: str) -> None:
         if status == STATUS_SENT:
             report.sent += 1
+        elif status == STATUS_EXISTING_CONVERSATION:
+            report.skipped_existing_conversation += 1
         else:
             report.failed += 1
 
@@ -132,13 +170,17 @@ class OutreachService:
     @staticmethod
     def _deliver(driver, locators, tg_id: int, contact: Contact, template: str) -> str:
         try:
-            send_message(driver, locators, contact, render_message(template, contact))
+            sent = send_message(driver, locators, contact, render_message(template, contact))
         except MessageSendError as error:
             print(f"[OUTREACH] Не отправлено {contact.profile_url}: {error}")
             record_outreach(tg_id, contact, STATUS_FAILED)
             return STATUS_FAILED
 
-        record_outreach(tg_id, contact, STATUS_SENT)
+        if not sent:
+            record_outreach(tg_id, contact, STATUS_EXISTING_CONVERSATION)
+            return STATUS_EXISTING_CONVERSATION
+
+        record_outreach(tg_id, contact, STATUS_SENT, verified=True)
         return STATUS_SENT
 
     @contextmanager

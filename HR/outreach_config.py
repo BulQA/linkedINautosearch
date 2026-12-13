@@ -14,3 +14,12 @@ STAGNANT_ROUNDS_TO_STOP = 3
 
 MAX_TEMPLATE_LENGTH = 1000
 PREVIEW_CONTACTS_COUNT = 10
+
+# Текстовые элементы существующих сообщений в открытом окне переписки LinkedIn.
+# Composer намеренно не включён: он есть и в новом пустом чате.
+MESSAGE_HISTORY_SELECTORS = (
+    ".msg-s-event-listitem__body",
+    ".msg-s-event-listitem__message-bubble",
+    ".msg-s-message-group__message-bubble",
+    ".msg-s-message-list__event .msg-s-message-group",
+)

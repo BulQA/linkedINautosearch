@@ -398,6 +398,7 @@ mindmap
 - `from core.db import get_site`
 - `from dataclasses import dataclass`
 - `from HR.outreach_config import DAILY_MESSAGE_LIMIT, PREVIEW_CONTACTS_COUNT`
+- `from HR.outreach_db import STATUS_SENT`
 - `from HR.outreach_models import render_message, validate_template`
 - `from HR.outreach_service import STOP_BLOCKED, STOP_BY_USER`
 - `from telebot import types`
@@ -406,7 +407,7 @@ mindmap
 
 **Функции и классы:**
 - `Draft (класс без методов)`
-- `OutreachFlow: __init__(), register(), _on_start(), _ask_template(), _on_template(), _scan(), _build_preview(), _confirm_keyboard(), _on_confirm(), _send(), _send.show_progress(), _build_summary(), _stop_keyboard(), _on_cancel(), _on_stop(), _try_lock(), _unlock(), _report_error(), _edit_quietly()`
+- `OutreachFlow: __init__(), register(), _on_start(), _ask_template(), _on_template(), _scan(), _build_preview(), _confirm_keyboard(), _template_keyboard(), _on_confirm(), _send(), _send.show_progress(), _build_summary(), _stop_keyboard(), _on_cancel_template(), _on_cancel_draft(), _on_stop(), _try_lock(), _is_busy(), _main_menu_keyboard(), _remember_menu(), _remove_inline_keyboard(), _unlock(), _report_error(), _edit_quietly()`
 - `OutreachFlow.__init__()`
 - `OutreachFlow.register()`
 - `OutreachFlow._on_start()`
@@ -415,14 +416,20 @@ mindmap
 - `OutreachFlow._scan()`
 - `OutreachFlow._build_preview()`
 - `OutreachFlow._confirm_keyboard()`
+- `OutreachFlow._template_keyboard()`
 - `OutreachFlow._on_confirm()`
 - `OutreachFlow._send()`
 - `OutreachFlow._send.show_progress()`
 - `OutreachFlow._build_summary()`
 - `OutreachFlow._stop_keyboard()`
-- `OutreachFlow._on_cancel()`
+- `OutreachFlow._on_cancel_template()`
+- `OutreachFlow._on_cancel_draft()`
 - `OutreachFlow._on_stop()`
 - `OutreachFlow._try_lock()`
+- `OutreachFlow._is_busy()`
+- `OutreachFlow._main_menu_keyboard()`
+- `OutreachFlow._remember_menu()`
+- `OutreachFlow._remove_inline_keyboard()`
 - `OutreachFlow._unlock()`
 - `OutreachFlow._report_error()`
 - `OutreachFlow._edit_quietly()`

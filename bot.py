@@ -194,7 +194,7 @@ def build_sites_keyboard(tg_id):
             types.InlineKeyboardButton(
                 "⏹ Выключить уведомления"
                 if ln_auto else
-                "▶️ Получать уведомеления о вакансиях",
+                "▶️ Получать уведомления о вакансиях",
                 callback_data="toggle_auto_linkedin"
             )
         )
@@ -202,7 +202,7 @@ def build_sites_keyboard(tg_id):
     if ln_linked:
         kb.add(
             types.InlineKeyboardButton(
-                "📨 Рассылка HR",
+                "📨 Найти HR-контакты",
                 callback_data=HR_OUTREACH_CALLBACK
             )
         )
@@ -491,6 +491,8 @@ register_outreach_callbacks(
     bot,
     OutreachService(HrContactFilter(load_filter_config())),
     parsing_lock,
+    build_sites_keyboard,
+    remember_main_menu,
 )
 
 

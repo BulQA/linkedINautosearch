@@ -29,6 +29,26 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 
 
+class _ChromeDriver(uc.Chrome):
+    _quit_complete = False
+
+    def quit(self):
+        if self._quit_complete:
+            return
+        super().quit()
+        self._quit_complete = True
+
+    def __del__(self):
+        # The upstream destructor kills the driver again before calling quit().
+        if not self._quit_complete:
+            self.quit()
+
+    @classmethod
+    def _ensure_close(cls, driver):
+        # undetected-chromedriver registers this callback for interpreter shutdown.
+        driver.quit()
+
+
 # ======================== ИНИЦИАЛИЗАЦИЯ ДРАЙВЕРА ========================
 
 def init_driver(headless=False):
@@ -99,13 +119,13 @@ def init_driver(headless=False):
     # ---------------------------------------------------------
     if chrome_version is not None:
         print(f"✔ Использую Chrome major version: {chrome_version}")
-        driver = uc.Chrome(
+        driver = _ChromeDriver(
             options=options,
             version_main=chrome_version,
         )
     else:
         print("⚠ Не удалось определить версию Chrome. Использую автоопределение UC.")
-        driver = uc.Chrome(options=options)
+        driver = _ChromeDriver(options=options)
 
     driver.set_script_timeout(5)
     driver.implicitly_wait(2)

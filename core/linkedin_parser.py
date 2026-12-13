@@ -694,7 +694,7 @@ def ensure_authenticated(driver, tg_id):
     ok = login_linkedin(driver, login, password)
 
     if not ok:
-        raise RuntimeError("[PARSER] Не удалось выполнить вход в LinkedIn.")
+        raise RuntimeError("[PARSER] Не удалось выполнить вход в LinkedIn. \n Перезапустите бот /start")
 
     try:
         new_cookies = driver.get_cookies()
