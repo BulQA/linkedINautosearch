@@ -128,8 +128,7 @@ class OutreachFlow:
         try:
             self._bot.send_message(
                 chat_id,
-                "🔎 Проверяю контакты и ищу HR-кандидатов без переписки. "
-                "\n Проверка может занять несколько минут…",
+                "🔎 Готовлю список HR-кандидатов для рассылки…",
             )
             with self._browser_lock:
                 scan = self._service.find_candidates(tg_id)
@@ -182,14 +181,21 @@ class OutreachFlow:
         more = f"\n…и ещё {hidden}" if hidden > 0 else ""
         sample = html.escape(render_message(template, scan.candidates[0]))
 
+        if scan.total_connections is None:
+            scan_details = f"✅ Сохранённых HR-кандидатов: <b>{len(scan.candidates)}</b>\n\n"
+        else:
+            scan_details = (
+                f"✅ Контактов просмотрено: <b>{scan.total_connections}</b>\n"
+                f"HR-кандидатов без переписки: <b>{len(scan.candidates)}</b>\n"
+                f"Переписка обнаружена при этой проверке: "
+                f"<b>{scan.skipped_existing_conversation}</b>\n"
+                f"Ранее обработано (отправлено/переписка): "
+                f"<b>{scan.skipped_previously_processed}</b>\n\n"
+            )
+
         return (
-            f"✅ Контактов просмотрено: <b>{scan.total_connections}</b>\n"
-            f"HR-кандидатов без переписки: <b>{len(scan.candidates)}</b>\n"
-            f"Переписка обнаружена при этой проверке: "
-            f"<b>{scan.skipped_existing_conversation}</b>\n"
-            f"Ранее обработано (отправлено/переписка): "
-            f"<b>{scan.skipped_previously_processed}</b>\n\n"
-            f"{names}{more}\n\n"
+            scan_details
+            + f"{names}{more}\n\n"
             f"📝 Так получит первый адресат:\n<i>{sample}</i>\n\n"
             f"Сегодня можно отправить ещё: <b>{remaining_today}</b> "
             f"(лимит {DAILY_MESSAGE_LIMIT} за 24 часа)."

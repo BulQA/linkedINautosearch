@@ -1,6 +1,5 @@
 """Оркестрация рассылки: найти HR-контакты и разослать им сообщения с лимитами."""
 
-import random
 import threading
 import time
 from contextlib import contextmanager
@@ -15,8 +14,6 @@ from vacancies.locators import load_locators
 from HR.message_sender import MessageSendError, has_existing_conversation, send_message
 from HR.outreach_config import (
     DAILY_MESSAGE_LIMIT,
-    MAX_DELAY_BETWEEN_MESSAGES,
-    MIN_DELAY_BETWEEN_MESSAGES,
     ROLLING_WINDOW_SECONDS,
 )
 from HR.outreach_db import (
@@ -38,7 +35,7 @@ STOP_BLOCKED = "session_blocked"
 
 @dataclass(frozen=True)
 class ScanResult:
-    total_connections: int
+    total_connections: int | None
     candidates: list
     skipped_existing_conversation: int = 0
     skipped_previously_processed: int = 0
@@ -71,10 +68,11 @@ class OutreachService:
         return max(0, DAILY_MESSAGE_LIMIT - count_sent_since(tg_id, window_start))
 
     def find_candidates(self, tg_id: int) -> ScanResult:
-        locators = self._locators_loader()
-        # Сначала поднимаем локально сохранённый список и не открываем эти профили заново.
         candidates = get_cached_candidates(tg_id)
-        cached_urls = {contact.profile_url for contact in candidates}
+        if candidates:
+            return ScanResult(total_connections=None, candidates=candidates)
+
+        locators = self._locators_loader()
         with self._browser(tg_id) as driver:
             connections = collect_connections(driver)
             target_contacts = [contact for contact in connections if self._filter.is_target(contact)]
@@ -85,7 +83,6 @@ class OutreachService:
             potential_candidates = [
                 contact for contact in target_contacts
                 if contact not in previously_processed
-                and contact.profile_url not in cached_urls
             ]
 
             skipped_existing = 0
@@ -146,11 +143,6 @@ class OutreachService:
                 if on_progress:
                     on_progress(position, len(candidates), contact, status)
 
-                has_more = position < len(candidates) and report.sent < allowed
-                if has_more and self._interrupted_during_pause(stop_event):
-                    report.stop_reason = STOP_BY_USER
-                    break
-
         return report
 
     @staticmethod
@@ -163,16 +155,11 @@ class OutreachService:
             report.failed += 1
 
     @staticmethod
-    def _interrupted_during_pause(stop_event: threading.Event) -> bool:
-        pause = random.uniform(MIN_DELAY_BETWEEN_MESSAGES, MAX_DELAY_BETWEEN_MESSAGES)
-        return stop_event.wait(pause)
-
-    @staticmethod
     def _deliver(driver, locators, tg_id: int, contact: Contact, template: str) -> str:
         try:
             sent = send_message(driver, locators, contact, render_message(template, contact))
         except MessageSendError as error:
-            print(f"[OUTREACH] Не отправлено {contact.profile_url}: {error}")
+            print(f"[OUTREACH] Не отправлено {error}")
             record_outreach(tg_id, contact, STATUS_FAILED)
             return STATUS_FAILED
 
@@ -181,6 +168,10 @@ class OutreachService:
             return STATUS_EXISTING_CONVERSATION
 
         record_outreach(tg_id, contact, STATUS_SENT, verified=True)
+        print(
+            f"[OUTREACH] LinkedIn подтвердил отправку: {contact.profile_url}",
+            flush=True,
+        )
         return STATUS_SENT
 
     @contextmanager

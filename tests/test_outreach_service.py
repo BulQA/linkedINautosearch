@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import threading
+from unittest.mock import Mock
 
 from HR import outreach_service
 from HR.outreach_models import Contact
@@ -30,10 +31,10 @@ def test_campaign_continues_until_successful_send_quota_is_met(monkeypatch):
         service, "_deliver",
         lambda *_args: next(outcomes),
     )
-    monkeypatch.setattr(service, "_interrupted_during_pause", lambda _event: False)
-
+    stop_event = Mock(wraps=threading.Event())
+    stop_event.wait.side_effect = AssertionError("Campaign paused between contacts")
     report = service.send_campaign(
-        42, contacts, "Hi {first_name}", threading.Event(),
+        42, contacts, "Hi {first_name}", stop_event,
         on_progress=lambda *args: progress.append(args),
     )
 
@@ -59,8 +60,19 @@ def test_campaign_defers_all_candidates_when_daily_quota_is_exhausted(monkeypatc
     assert report.deferred_by_daily_limit == 1
 
 
-def test_scan_reuses_cached_contacts_and_continues_after_profile_error(monkeypatch):
+def test_find_candidates_uses_saved_profiles_without_opening_browser(monkeypatch):
     cached = Contact("Cached Candidate", "https://linkedin.com/in/cached", "HR")
+    monkeypatch.setattr(outreach_service, "get_cached_candidates", lambda _tg_id: [cached])
+
+    def unexpected_browser():
+        raise AssertionError("Browser opened with saved candidates available")
+
+    service = outreach_service.OutreachService(hr_filter=None, driver_factory=unexpected_browser)
+
+    assert service.find_candidates(42) == outreach_service.ScanResult(None, [cached])
+
+
+def test_scan_with_empty_cache_continues_after_profile_error(monkeypatch):
     failed = Contact("Broken Profile", "https://linkedin.com/in/broken", "HR")
     fresh = Contact("Fresh Candidate", "https://linkedin.com/in/fresh", "HR")
     service = outreach_service.OutreachService(hr_filter=object())
@@ -78,9 +90,9 @@ def test_scan_reuses_cached_contacts_and_continues_after_profile_error(monkeypat
     service._filter = TargetFilter()
     monkeypatch.setattr(service, "_locators_loader", lambda: {})
     monkeypatch.setattr(service, "_browser", fake_browser)
-    monkeypatch.setattr(outreach_service, "get_cached_candidates", lambda _tg_id: [cached])
+    monkeypatch.setattr(outreach_service, "get_cached_candidates", lambda _tg_id: [])
     monkeypatch.setattr(
-        outreach_service, "collect_connections", lambda _driver: [cached, failed, fresh]
+        outreach_service, "collect_connections", lambda _driver: [failed, fresh]
     )
     monkeypatch.setattr(outreach_service, "was_contacted", lambda *_args: False)
 
@@ -97,7 +109,7 @@ def test_scan_reuses_cached_contacts_and_continues_after_profile_error(monkeypat
 
     result = service.find_candidates(42)
 
-    assert result.candidates == [cached, fresh]
+    assert result == outreach_service.ScanResult(2, [fresh])
     assert [(contact, status) for contact, status in recorded] == [
         (failed, outreach_service.STATUS_FAILED),
         (fresh, outreach_service.STATUS_CANDIDATE),

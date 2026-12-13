@@ -1,11 +1,17 @@
-"""Отправка одного сообщения контакту 1-го круга через окно чата на странице профиля."""
+"""Отправка одного сообщения контакту первого круга через раздел «Сообщения»."""
 
 import time
 from urllib.parse import urlsplit
 
-from selenium.common.exceptions import StaleElementReferenceException, WebDriverException
+from selenium.common.exceptions import (
+    StaleElementReferenceException,
+    TimeoutException,
+    WebDriverException,
+)
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
 
 from core.driver_utils import random_sleep
 from vacancies.locators import candidate_list
@@ -14,34 +20,43 @@ from core.page_guard import ensure_not_blocked
 from HR.outreach_config import MESSAGE_HISTORY_SELECTORS
 
 ELEMENT_WAIT_SECONDS = 10
+COMPOSE_URL = "https://www.linkedin.com/messaging/compose/"
+RECIPIENT_INPUT = "main .msg-thread input.msg-connections-typeahead__search-field"
+RECIPIENT_OPTIONS = "main .msg-thread .msg-connections-typeahead__search-result dt"
+RECIPIENT_PILLS = ".msg-connections-typeahead__added-recipients .artdeco-pill__text"
+FIRST_DEGREE_LABELS = {"1st", "1-й", "1-ый", "1-ლი", "1-ელ"}
 SEND_ICON_SELECTOR = "svg#paper-plane-diagonal-outline-small"
 
 BY_STRATEGIES = {"css": By.CSS_SELECTOR, "xpath": By.XPATH}
 
 MESSAGE_BOX_DISCOVERY_SCRIPT = """
+const root = arguments[0] || document;
 const isVisible = (element) => {
     const rect = element.getBoundingClientRect();
     const style = window.getComputedStyle(element);
     return rect.width > 0 && rect.height > 0
         && style.display !== 'none' && style.visibility !== 'hidden';
 };
-const editorSelector = 'textarea, input, [role="textbox"], [contenteditable="true"]';
-const editors = Array.from(document.querySelectorAll(editorSelector)).filter(isVisible);
+const editorSelector = 'textarea, input[type="text"], input:not([type]), [contenteditable]';
+const editors = Array.from(root.querySelectorAll(editorSelector)).filter((element) =>
+    isVisible(element) && (element.isContentEditable || (
+        element.matches('textarea, input') && !element.disabled && !element.readOnly
+    ))
+);
+const formEditor = editors.find((element) =>
+    element.closest('[id^="msg-form-"], form.msg-form')
+);
+if (formEditor) return formEditor;
+
 const labelOf = (element) => [
     element.getAttribute('aria-label'),
     element.getAttribute('placeholder'),
     element.getAttribute('data-placeholder'),
 ].filter(Boolean).join(' ').toLowerCase();
 const labeledEditor = editors.find((element) =>
-    labelOf(element).includes('напишите сообщение')
+    /напишите сообщение|write a message|type a message/.test(labelOf(element))
 );
-if (labeledEditor) return labeledEditor;
-const form = Array.from(document.querySelectorAll('[id^="msg-form-"]')).find(isVisible);
-if (form) {
-    const formEditor = form.querySelector(editorSelector);
-    if (formEditor && isVisible(formEditor)) return formEditor;
-}
-return null;
+return labeledEditor || null;
 """
 
 
@@ -64,9 +79,12 @@ def send_message(driver, locators: dict, contact: Contact, text: str) -> bool:
             f"Текст не появился в поле ввода сообщения: {contact.profile_url}"
         )
 
-    _click_send_button(driver, locators, message_box)
+    _click_send_button(driver, locators, message_box, root=dialog)
 
-    if not _wait_for_sent_message(dialog, text, fallback_root=driver):
+    if not _wait_for_sent_message(
+        dialog, text, fallback_root=driver,
+        dialog_selectors=candidate_list(locators, "message_dialog"),
+    ):
         raise MessageSendError(
             f"LinkedIn не подтвердил появление отправленного текста в переписке: "
             f"{contact.profile_url}"
@@ -85,44 +103,72 @@ def has_existing_conversation(driver, locators: dict, contact: Contact) -> bool:
 
 
 def _open_message_composer(driver, locators: dict, contact: Contact):
-    driver.get(contact.profile_url)
-    random_sleep(3.0, 6.0)
+    driver.get(COMPOSE_URL)
     ensure_not_blocked(driver)
 
-    message_button = _wait_for(driver, locators, "message_button")
-    compose_url = _profile_compose_url(message_button, driver.current_url)
-    random_sleep(3.0, 3.0)
-    _click(driver, message_button)
-    random_sleep(1.0, 2.0)
+    name = _normalize_name(contact.full_name)
+    if not name:
+        raise MessageSendError(f"Имя адресата не сохранено: {contact.profile_url}")
 
-    # LinkedIn не на всех профилях использует один и тот же bubble wrapper.
-    # Если обёртка не появилась, ищем composer по прежнему устойчивому CSS-локатору.
-    dialog = _wait_for_optional(driver, locators, "message_dialog", timeout=2.0)
+    wait = WebDriverWait(
+        driver, ELEMENT_WAIT_SECONDS, ignored_exceptions=(StaleElementReferenceException,)
+    )
     try:
-        message_box = _wait_for(driver, locators, "message_box", root=dialog)
-    except MessageSendError:
-        if compose_url is None or driver.current_url == compose_url:
-            raise
-        driver.get(compose_url)
+        field = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, RECIPIENT_INPUT)))
+        field.send_keys(contact.full_name.strip())
+        wait.until(lambda browser: _select_recipient(browser, name))
+        dialog = wait.until(lambda browser: _dialog_for_recipient(browser, locators, name))
+    except TimeoutException as error:
         ensure_not_blocked(driver)
-        dialog = _wait_for_optional(driver, locators, "message_dialog", timeout=2.0)
-        message_box = _wait_for(driver, locators, "message_box", root=dialog)
-    return dialog, message_box
+        raise MessageSendError(
+            f"Не удалось выбрать контакт первого круга в разделе «Сообщения»: {contact.full_name}"
+        ) from error
 
-
-def _profile_compose_url(message_button, profile_url: str) -> str | None:
-    href = message_button.get_attribute("href")
-    if not isinstance(href, str) or not isinstance(profile_url, str):
-        return None
-
-    compose = urlsplit(href)
-    profile = urlsplit(profile_url)
+    ensure_not_blocked(driver)
+    url = urlsplit(driver.current_url)
     if (
-        compose.scheme == profile.scheme == "https"
-        and compose.netloc == profile.netloc
-        and compose.path.rstrip("/") == "/messaging/compose"
+        url.scheme != "https"
+        or url.hostname != "www.linkedin.com"
+        or not url.path.startswith("/messaging/")
     ):
-        return href
+        raise MessageSendError(f"LinkedIn открыл страницу вне раздела «Сообщения»: {contact.profile_url}")
+    return dialog, _wait_for(driver, locators, "message_box", root=dialog)
+
+
+def _normalize_name(name: str) -> str:
+    return " ".join(name.split()).casefold()
+
+
+def _select_recipient(driver, name: str) -> bool:
+    matches = []
+    for label in driver.find_elements(By.CSS_SELECTOR, RECIPIENT_OPTIONS):
+        if not label.is_displayed():
+            continue
+        displayed_name, _, degree = label.text.replace("·", "•").rpartition("•")
+        if _normalize_name(displayed_name) == name and _normalize_name(degree) in FIRST_DEGREE_LABELS:
+            matches.append(label)
+
+    if len(matches) > 1:
+        raise MessageSendError(f"Несколько контактов первого круга с именем {matches[0].text}")
+    if not matches:
+        return False
+
+    matches[0].find_element(By.XPATH, "./ancestor::li[1]").click()
+    return True
+
+
+def _dialog_for_recipient(driver, locators: dict, name: str):
+    for selector in candidate_list(locators, "message_dialog"):
+        for dialog in driver.find_elements(By.CSS_SELECTOR, selector):
+            if not dialog.is_displayed():
+                continue
+            recipients = [
+                _normalize_name(pill.text)
+                for pill in dialog.find_elements(By.CSS_SELECTOR, RECIPIENT_PILLS)
+                if pill.is_displayed()
+            ]
+            if recipients == [name]:
+                return dialog
     return None
 
 
@@ -166,22 +212,37 @@ def _wait_for_composer_text(message_box, text: str, timeout: float = 3.0) -> boo
 
 
 def _wait_for_sent_message(
-    dialog, text: str, timeout: float = 10.0, fallback_root=None
+    dialog, text: str, timeout: float = 10.0, fallback_root=None, dialog_selectors=()
 ) -> bool:
     """Подтверждает отправку по появлению текста в истории диалога."""
     expected = " ".join(text.split())
     if not expected:
         return False
 
-    search_root = dialog if dialog is not None else fallback_root
-    if search_root is None:
+    if dialog is None and fallback_root is None:
         return False
 
+    search_root = dialog
     deadline = time.time() + timeout
     while time.time() < deadline:
+        if search_root is None and fallback_root is not None:
+            search_root = next((
+                candidate
+                for selector in dialog_selectors
+                for candidate in fallback_root.find_elements(By.CSS_SELECTOR, selector)
+                if candidate.is_displayed()
+            ), None)
+        if search_root is None:
+            time.sleep(0.5)
+            continue
+
         for selector in MESSAGE_HISTORY_SELECTORS:
             try:
                 elements = search_root.find_elements(By.CSS_SELECTOR, selector)
+            except StaleElementReferenceException:
+                # После отправки LinkedIn может заменить диалог при переходе на его постоянный URL.
+                search_root = None
+                break
             except WebDriverException:
                 continue
 
@@ -199,23 +260,26 @@ def _wait_for_sent_message(
 def _wait_for(driver, locators: dict, key: str, root=None):
     """Первый видимый элемент среди кандидатов локатора; иначе MessageSendError."""
     by = BY_STRATEGIES[locators.get(key, {}).get("by", "css")]
+    selectors = candidate_list(locators, key)
+    search_root = root if root is not None else driver
     deadline = time.time() + ELEMENT_WAIT_SECONDS
 
     while time.time() < deadline:
-        for selector in candidate_list(locators, key):
-            search_roots = [root, driver] if root is not None else [driver]
-            for search_root in search_roots:
+        try:
+            for selector in selectors:
                 for element in search_root.find_elements(by, selector):
                     if element.is_displayed():
                         return element
 
-        if key == "message_box":
-            element = _find_message_box_via_dom(driver)
-            if element is not None and element.is_displayed():
-                return element
+            if key == "message_box":
+                element = _find_message_box_via_dom(driver, root)
+                if element is not None and element.is_displayed():
+                    return element
+        except StaleElementReferenceException:
+            pass
         time.sleep(0.5)
 
-    selector_count = len(candidate_list(locators, key))
+    selector_count = len(selectors)
     editor_details = _visible_editor_details(driver) if key == "message_box" else None
     editor_note = f"; видимые редакторы: {editor_details or 'не обнаружены'}" if key == "message_box" else ""
     raise MessageSendError(
@@ -224,10 +288,10 @@ def _wait_for(driver, locators: dict, key: str, root=None):
     )
 
 
-def _find_message_box_via_dom(driver):
+def _find_message_box_via_dom(driver, root=None):
     """Ищет текущий редактор по accessible label через Selenium execute_script."""
     try:
-        return driver.execute_script(MESSAGE_BOX_DISCOVERY_SCRIPT)
+        return driver.execute_script(MESSAGE_BOX_DISCOVERY_SCRIPT, root)
     except WebDriverException:
         return None
 
@@ -258,27 +322,14 @@ def _visible_editor_details(driver):
         return []
 
 
-def _wait_for_optional(driver, locators: dict, key: str, timeout: float):
-    """Ищет необязательную обёртку ограниченное время, не прерывая отправку."""
-    by = BY_STRATEGIES[locators.get(key, {}).get("by", "css")]
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        for selector in candidate_list(locators, key):
-            for element in driver.find_elements(by, selector):
-                if element.is_displayed():
-                    return element
-        time.sleep(0.25)
-    return None
-
-
 def _click(driver, element) -> None:
     driver.execute_script("arguments[0].click();", element)
 
 
-def _click_send_button(driver, locators: dict, message_box) -> None:
+def _click_send_button(driver, locators: dict, message_box, root=None) -> None:
     """Ждёт активации кнопки, ищет её по SVG при необходимости, затем использует Enter как запасной путь."""
     try:
-        button = _wait_for_enabled_send_button(driver, locators)
+        button = _wait_for_enabled_send_button(driver, locators, root=root)
         _click(driver, button)
         return
     except (MessageSendError, WebDriverException):
@@ -291,19 +342,20 @@ def _click_send_button(driver, locators: dict, message_box) -> None:
             raise MessageSendError("Не удалось отправить сообщение кнопкой или клавишей Enter") from error
 
 
-def _wait_for_enabled_send_button(driver, locators: dict):
+def _wait_for_enabled_send_button(driver, locators: dict, root=None):
     """Ждёт видимую и активную кнопку отправки, включая fallback по SVG-иконке."""
     deadline = time.time() + ELEMENT_WAIT_SECONDS
+    search_root = root if root is not None else driver
     while time.time() < deadline:
         try:
             by = BY_STRATEGIES[locators.get("message_send", {}).get("by", "css")]
             for selector in candidate_list(locators, "message_send"):
-                for button in driver.find_elements(by, selector):
+                for button in search_root.find_elements(by, selector):
                     if button.is_displayed() and button.is_enabled():
                         return button
 
             # LinkedIn иногда меняет классы кнопки, сохраняя SVG-иконку.
-            icons = driver.find_elements(By.CSS_SELECTOR, SEND_ICON_SELECTOR)
+            icons = search_root.find_elements(By.CSS_SELECTOR, SEND_ICON_SELECTOR)
             for icon in icons:
                 try:
                     button = icon.find_element(By.XPATH, "./ancestor::button[1]")

@@ -82,43 +82,25 @@
       "[class*='no-results']"
     ]
   },
-  "message_button": {
-    "by": "xpath",
-    "active": "//main//a[.//span[normalize-space()='Отправить сообщение']]",
-    "candidates": [
-      "//main//a[.//span[normalize-space()='Отправить сообщение']]",
-      "//main//button[.//span[normalize-space()='Отправить сообщение']]",
-      "//main//button[contains(@aria-label,'Message') or contains(@aria-label,'Сообщение')]",
-      "//main//button[contains(@aria-label,'შეტყობინება')]",
-      "//main//button[.//span[normalize-space()='Message']]",
-      "//main//button[.//span[normalize-space()='Сообщение']]",
-      "/html/body/div/div[1]/div[2]/div[2]/div/main/div/div/section/div/div/div[2]/div/div/section/div/div/div[2]/div[3]/div/div[1]/div/div[1]/a/span/span"
-    ]
-  },
   "message_dialog": {
     "by": "css",
-    "active": ".msg-overlay-conversation-bubble__content-wrapper",
-    "candidates": [
-      ".msg-overlay-conversation-bubble__content-wrapper",
-      ".msg-overlay-conversation-bubble"
-    ]
+    "active": "main .msg-thread",
+    "candidates": ["main .msg-thread"]
   },
   "message_box": {
     "by": "css",
     "active": "div.msg-form__contenteditable[contenteditable='true']",
     "candidates": [
       "div.msg-form__contenteditable[contenteditable='true']",
-      "div[role='textbox'][contenteditable='true']",
+      "[id^='msg-form-'] [contenteditable]:not([contenteditable='false'])",
+      "[id^='msg-form-'] textarea",
+      "[id^='msg-form-'] [role='textbox']",
       "div[role='textbox'][contenteditable='true'][aria-label='Напишите сообщение…']",
       "div[contenteditable='true'][aria-label*='Напишите сообщение']",
       "div[contenteditable='true'][data-placeholder*='Напишите сообщение']",
       "[aria-label='Напишите сообщение…']",
       "[aria-label*='Напишите сообщение']",
-      "[id^='msg-form-'] [role='textbox']",
-      "[id^='msg-form-'] textarea",
-      "[role='textbox']",
-      "textarea[placeholder*='сообщение']",
-      "div[contenteditable='true']"
+      "textarea[placeholder*='сообщение']"
     ]
   },
   "message_send": {
