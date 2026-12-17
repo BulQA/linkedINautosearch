@@ -2,15 +2,23 @@
 
 import html
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import cycle
 
 from telebot import types
 
+from core.console import log
 from core.db import get_site
-from HR.outreach_config import DAILY_MESSAGE_LIMIT, PREVIEW_CONTACTS_COUNT
-from HR.outreach_db import STATUS_EXISTING_CONVERSATION, STATUS_SENT
+from core.notifications import info_keyboard, send_info
+from HR.outreach_config import (
+    DAILY_MESSAGE_LIMIT, MAX_TEMPLATE_LENGTH, ROLLING_WINDOW_HOURS,
+)
+from HR.outreach_db import STATUS_EXISTING_CONVERSATION, STATUS_FAILED, STATUS_SENT
 from HR.outreach_models import render_message, validate_template
-from HR.outreach_service import STOP_BLOCKED, STOP_BY_USER
+from HR.outreach_service import (
+    STOP_BLOCKED, STOP_BY_USER, OutreachSummary, ScanResult, available_count,
+)
 
 CB_START = "hr_outreach_start"
 CB_CONFIRM = "hr_outreach_confirm"
@@ -18,10 +26,15 @@ CB_CANCEL_TEMPLATE = "hr_outreach_cancel_template"
 CB_CANCEL_DRAFT = "hr_outreach_cancel_draft"
 CB_STOP = "hr_outreach_stop"
 
+SCAN_FRAME_SECONDS = 1.5
+SCAN_FRAMES = tuple(
+    f"🔎 Ищу HR в сети контактов  {dots}" for dots in ("●○○", "○●○", "○○●", "○●○")
+)
+
 TEMPLATE_PROMPT = (
     "✍️ Пришлите текст сообщения для HR.\n\n"
     "Можно использовать {first_name} — подставится имя получателя.\n"
-    "Длина — до 1000 символов. Эмодзи использовать нельзя."
+    f"Длина — до {MAX_TEMPLATE_LENGTH} символов. Эмодзи использовать нельзя."
 )
 
 STOP_NOTES = {
@@ -38,16 +51,14 @@ class Draft:
     template: str
     candidates: list
     preview_message_id: int
-    skipped_existing_conversation: int = 0
+    confirmed_limit: int | None = None
 
 
 class OutreachFlow:
-    def __init__(self, bot, service, browser_lock, build_main_menu, remember_main_menu):
+    def __init__(self, bot, service, browser_lock):
         self._bot = bot
         self._service = service
         self._browser_lock = browser_lock
-        self._build_main_menu = build_main_menu
-        self._remember_main_menu = remember_main_menu
         self._drafts = {}
         self._stop_events = {}
         self._template_prompts = {}
@@ -81,15 +92,44 @@ class OutreachFlow:
             self._bot.answer_callback_query(call.id, "⏳ Рассылка уже выполняется.")
             return
 
-        self._drafts.pop(tg_id, None)
         self._bot.answer_callback_query(call.id)
-        self._ask_template(tg_id, call.message.chat.id, TEMPLATE_PROMPT)
+        chat_id = call.message.chat.id
+        try:
+            summary = self._service.recent_summary(tg_id)
+            if summary is not None:
+                send_info(self._bot, chat_id, self._format_history(summary))
+        except Exception as error:
+            self._report_error(chat_id, "Не удалось показать сводку по HR", error)
+            return
+
+        self._drafts.pop(tg_id, None)
+        previous_prompt = self._template_prompts.pop(tg_id, None)
+        if previous_prompt:
+            self._set_step_markup(*previous_prompt)
+
+        if summary is not None and summary.remaining == 0:
+            if previous_prompt:
+                self._bot.clear_step_handler_by_chat_id(previous_prompt[0])
+            return
+        self._ask_template(tg_id, chat_id, TEMPLATE_PROMPT)
+
+    @staticmethod
+    def _format_available(count: int) -> str:
+        if count == 0:
+            return "✅ Доступно для рассылки: 0"
+        return f"📨 Максимум отправок после проверки: {count}"
+
+    @staticmethod
+    def _format_history(summary: OutreachSummary) -> str:
+        return (
+            "📋 Вы уже связывались с HR:\n"
+            f"├ Отправили сообщений: {summary.sent}\n"
+            f"├ Ранее обнаружена переписка: {summary.previous_conversations}\n"
+            f"└ Ошибок проверки: {summary.check_errors}\n\n"
+            + OutreachFlow._format_available(summary.available)
+        )
 
     def _ask_template(self, tg_id, chat_id, text):
-        previous_prompt = self._template_prompts.get(tg_id)
-        if previous_prompt:
-            self._remove_inline_keyboard(*previous_prompt)
-
         prompt = self._bot.send_message(
             chat_id,
             text,
@@ -107,15 +147,16 @@ class OutreachFlow:
         error = validate_template(message.text) if is_plain_text else "Нужен обычный текст."
 
         if error:
-            self._ask_template(tg_id, chat_id, f"⚠️ {error} Пришлите текст ещё раз.")
+            retry = self._bot.send_message(chat_id, f"⚠️ {error} Пришлите текст ещё раз.")
+            self._bot.register_next_step_handler(retry, self._on_template)
             return
 
         prompt = self._template_prompts.pop(tg_id, None)
         if prompt:
-            self._remove_inline_keyboard(*prompt)
+            self._set_step_markup(*prompt)
 
         if not self._try_lock(tg_id):
-            self._bot.send_message(chat_id, "⏳ Рассылка уже выполняется.")
+            send_info(self._bot, chat_id, "⏳ Рассылка уже выполняется.")
             return
 
         threading.Thread(
@@ -124,82 +165,118 @@ class OutreachFlow:
 
     # ======================== ШАГ 2: скан сети и превью ========================
 
+    @contextmanager
+    def _scan_animation(self, chat_id):
+        try:
+            status = self._bot.send_message(chat_id, SCAN_FRAMES[0], timeout=3)
+        except Exception as error:
+            log(f"Не удалось показать индикатор поиска HR: {error}")
+            yield
+            return
+
+        stop = threading.Event()
+
+        def animate():
+            frames = cycle(SCAN_FRAMES)
+            next(frames)  # Первый кадр уже отправлен.
+            while not stop.wait(SCAN_FRAME_SECONDS):
+                try:
+                    self._bot.edit_message_text(
+                        next(frames), chat_id, status.message_id, timeout=3,
+                    )
+                except Exception as error:
+                    log(f"Не удалось обновить индикатор поиска HR: {error}")
+                    return
+
+        worker = threading.Thread(target=animate, daemon=True)
+        worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            worker.join()
+            try:
+                self._bot.delete_message(chat_id, status.message_id, timeout=3)
+            except Exception as error:
+                log(f"Не удалось убрать индикатор поиска HR: {error}")
+                self._edit_quietly("Поиск HR завершён.", chat_id, status.message_id, info_keyboard())
+
     def _scan(self, chat_id, tg_id, template):
         try:
-            self._bot.send_message(
-                chat_id,
-                "🔎 Готовлю список HR-кандидатов для рассылки…",
-            )
-            with self._browser_lock:
+            with self._scan_animation(chat_id), self._browser_lock:
                 scan = self._service.find_candidates(tg_id)
         except Exception as error:
             self._unlock(tg_id)
-            self._report_error(chat_id, "Ошибка сканирования", error, tg_id)
+            self._report_error(chat_id, "Ошибка сканирования", error)
             return
 
         try:
             if not scan.candidates:
-                result = self._bot.send_message(
-                    chat_id,
-                    f"Просмотрено контактов: {scan.total_connections}.\n"
-                    "Новых HR-кандидатов без переписки не найдено.\n"
-                    f"Переписка обнаружена при этой проверке: "
-                    f"{scan.skipped_existing_conversation}.\n"
-                    "Ранее обработано (отправлено или уже была переписка): "
-                    f"{scan.skipped_previously_processed}.",
-                    reply_markup=self._main_menu_keyboard(tg_id),
-                )
-                self._remember_menu(tg_id, chat_id, result.message_id)
+                send_info(self._bot, chat_id, self._format_scan_report(scan, available=0))
                 return
 
+            remaining = self._service.remaining_today(tg_id)
+            available = available_count(len(scan.candidates), remaining)
             preview = self._bot.send_message(
                 chat_id,
-                self._build_preview(tg_id, scan, template),
+                self._build_preview(scan, template, remaining),
                 parse_mode="HTML",
-                reply_markup=self._confirm_keyboard(
-                    min(len(scan.candidates), self._service.remaining_today(tg_id))
-                ),
+                reply_markup=self._confirm_keyboard(available) if available else info_keyboard(),
             )
+            if not available:
+                return
             self._drafts[tg_id] = Draft(
                 template,
                 scan.candidates,
                 preview.message_id,
-                scan.skipped_existing_conversation,
+                confirmed_limit=available,
             )
         except Exception as error:
-            self._report_error(chat_id, "Не удалось показать результаты сканирования", error, tg_id)
+            self._report_error(chat_id, "Не удалось показать результаты сканирования", error)
         finally:
             self._unlock(tg_id)
 
-    def _build_preview(self, tg_id, scan, template) -> str:
-        shown = scan.candidates[:PREVIEW_CONTACTS_COUNT]
-        remaining_today = self._service.remaining_today(tg_id)
-        names = "\n".join(
-            f"• {html.escape(c.full_name)} — {html.escape(c.headline)}" for c in shown
+    @staticmethod
+    def _format_scan_report(scan: ScanResult, available: int) -> str:
+        return (
+            "📋 Результаты последней проверки:\n"
+            f"╔ Уже отправляли сообщение: {scan.previously_sent}\n"
+            f"╠ Ранее общались: {scan.previous_conversations}\n"
+            f"╚ К проверке: {len(scan.candidates)}\n\n"
+            + OutreachFlow._format_available(available)
         )
-        hidden = len(scan.candidates) - len(shown)
-        more = f"\n…и ещё {hidden}" if hidden > 0 else ""
-        sample = html.escape(render_message(template, scan.candidates[0]))
 
+    @staticmethod
+    def _format_limit(stage: str, remaining: int) -> str:
+        return (
+            f"📊 {stage} доступно <b>{remaining}</b> из {DAILY_MESSAGE_LIMIT} сообщений.\n"
+            f"Учитываются отправки за последние {ROLLING_WINDOW_HOURS} часа."
+        )
+
+    def _build_preview(self, scan, template, remaining: int) -> str:
+        available = available_count(len(scan.candidates), remaining)
         if scan.total_connections is None:
-            scan_details = f"✅ Сохранённых HR-кандидатов: <b>{len(scan.candidates)}</b>\n\n"
-        else:
             scan_details = (
-                f"✅ Контактов просмотрено: <b>{scan.total_connections}</b>\n"
-                f"HR-кандидатов без переписки: <b>{len(scan.candidates)}</b>\n"
-                f"Переписка обнаружена при этой проверке: "
-                f"<b>{scan.skipped_existing_conversation}</b>\n"
-                f"Ранее обработано (отправлено/переписка): "
-                f"<b>{scan.skipped_previously_processed}</b>\n\n"
+                f"Сохранённых HR для проверки: <b>{len(scan.candidates)}</b>\n"
+                f"{self._format_available(available)}\n\n"
+            )
+        else:
+            scan_details = self._format_scan_report(scan, available) + "\n\n"
+
+        if not available:
+            return (
+                scan_details + self._format_limit("До рассылки", remaining)
+                + "\n⏳ Суточный лимит исчерпан."
             )
 
+        sample = html.escape(render_message(template, scan.candidates[0]))
         return (
             scan_details
-            + f"{names}{more}\n\n"
-            f"📝 Так получит первый адресат:\n<i>{sample}</i>\n\n"
-            f"Сегодня можно отправить ещё: <b>{remaining_today}</b> "
-            f"(лимит {DAILY_MESSAGE_LIMIT} за 24 часа)."
-            + ("\n⏳ Суточный лимит исчерпан." if remaining_today == 0 else "")
+            + f"📝 Пример для первого контакта:\n<i>{sample}</i>\n\n"
+            "После подтверждения проверю каждого по очереди. "
+            "Если переписки нет, сразу отправлю сообщение. "
+            "Если переписка есть или проверка не удалась, пропущу контакт.\n\n"
+            + self._format_limit("До рассылки", remaining)
         )
 
     @staticmethod
@@ -207,7 +284,7 @@ class OutreachFlow:
         keyboard = types.InlineKeyboardMarkup()
         if count > 0:
             keyboard.add(
-                types.InlineKeyboardButton(f"✅ Отправить ({count})", callback_data=CB_CONFIRM)
+                types.InlineKeyboardButton(f"✅ Отправить до {count}", callback_data=CB_CONFIRM)
             )
         keyboard.add(types.InlineKeyboardButton("❌ Отмена", callback_data=CB_CANCEL_DRAFT))
         return keyboard
@@ -238,21 +315,19 @@ class OutreachFlow:
 
         try:
             self._bot.answer_callback_query(call.id)
-            self._bot.edit_message_reply_markup(
-                chat_id, call.message.message_id, reply_markup=None
-            )
             progress = self._bot.send_message(
-                chat_id, "📨 Начинаю отправку…", reply_markup=self._stop_keyboard()
+                chat_id, "📨 Проверяю диалоги и отправляю сообщения…", reply_markup=self._stop_keyboard()
             )
         except Exception as error:
             self._drafts[tg_id] = draft
             self._unlock(tg_id)
-            self._report_error(chat_id, "Не удалось запустить рассылку", error, tg_id)
+            self._report_error(chat_id, "Не удалось запустить рассылку", error)
             return
 
         threading.Thread(
             target=self._send, args=(chat_id, tg_id, draft, progress.message_id), daemon=True
         ).start()
+        self._set_step_markup(chat_id, call.message.message_id, info_keyboard())
 
     def _send(self, chat_id, tg_id, draft, progress_message_id):
         stop_event = threading.Event()
@@ -260,42 +335,47 @@ class OutreachFlow:
 
         def show_progress(done, total, contact, status):
             if status == STATUS_SENT:
-                icon = "✅"
+                result = "✅ Отправлено"
             elif status == STATUS_EXISTING_CONVERSATION:
-                icon = "⏭️"
+                result = "⏭️ Уже есть переписка"
+            elif status == STATUS_FAILED:
+                result = "⚠️ Ошибка проверки"
             else:
-                icon = "⚠️"
+                result = "⚠️ Ошибка отправки"
             self._edit_quietly(
-                f"📨 Обработано {done}/{total} {icon}: {html.escape(contact.full_name)}",
+                f"📨 Проверено контактов: {done}/{total}\n"
+                f"{result} — {html.escape(contact.full_name)}",
                 chat_id, progress_message_id, self._stop_keyboard(),
             )
 
         try:
             with self._browser_lock:
                 report = self._service.send_campaign(
-                    tg_id, draft.candidates, draft.template, stop_event, show_progress
+                    tg_id, draft.candidates, draft.template, stop_event, show_progress,
+                    confirmed_limit=draft.confirmed_limit,
                 )
         except Exception as error:
-            self._report_error(chat_id, "Ошибка рассылки", error, tg_id)
+            self._set_step_markup(chat_id, progress_message_id)
+            self._report_error(chat_id, "Ошибка рассылки", error)
             return
         finally:
             self._stop_events.pop(tg_id, None)
             self._unlock(tg_id)
 
         self._edit_quietly(
-            self._build_summary(report, draft.skipped_existing_conversation),
+            self._build_summary(tg_id, report),
             chat_id,
             progress_message_id,
-            self._main_menu_keyboard(tg_id),
+            info_keyboard(),
         )
-        self._remember_menu(tg_id, chat_id, progress_message_id)
 
-    @staticmethod
-    def _build_summary(report, skipped_existing_conversation=0) -> str:
+    def _build_summary(self, tg_id, report) -> str:
         lines = [
             "⏹ Рассылка остановлена." if report.stop_reason else "✅ Рассылка завершена.",
-            f"Отправлено: {report.sent}",
-            f"Не удалось: {report.failed}",
+            f"╔ Отправлено: {report.sent}",
+            f"╠ Уже есть переписка: {report.skipped_existing_conversation}",
+            f"╠ Ошибок проверки: {report.check_errors}",
+            f"╚ Ошибок отправки: {report.failed}",
         ]
 
         if report.stop_reason in STOP_NOTES:
@@ -307,9 +387,18 @@ class OutreachFlow:
                 "Запустите рассылку позже — уже написанным повторно писать не будем."
             )
 
-        skipped_existing = skipped_existing_conversation + report.skipped_existing_conversation
-        if skipped_existing:
-            lines.append(f"Пропущено из-за существующей переписки: {skipped_existing}")
+        if report.deferred_by_confirmation:
+            lines.append(f"Сверх подтверждённого количества: {report.deferred_by_confirmation}")
+        if report.unprocessed:
+            lines.append(f"Не обработано из-за остановки: {report.unprocessed}")
+
+        try:
+            remaining = self._service.remaining_today(tg_id)
+        except Exception as error:
+            log(f"Не удалось пересчитать остаток лимита: {error}")
+            lines.append("\n⚠️ Остаток лимита временно недоступен.")
+        else:
+            lines.append("\n" + self._format_limit("После рассылки", remaining))
 
         return "\n".join(lines)
 
@@ -336,9 +425,8 @@ class OutreachFlow:
             "❌ Создание HR-рассылки отменено.",
             chat_id,
             call.message.message_id,
-            self._main_menu_keyboard(tg_id),
+            info_keyboard(),
         )
-        self._remember_menu(tg_id, chat_id, call.message.message_id)
 
     def _on_cancel_draft(self, call):
         tg_id = call.from_user.id
@@ -354,9 +442,8 @@ class OutreachFlow:
             "❌ HR-рассылка отменена.",
             chat_id,
             call.message.message_id,
-            self._main_menu_keyboard(tg_id),
+            info_keyboard(),
         )
-        self._remember_menu(tg_id, chat_id, call.message.message_id)
 
     def _on_stop(self, call):
         current = self._stop_events.get(call.from_user.id)
@@ -382,46 +469,35 @@ class OutreachFlow:
         with self._state_lock:
             return tg_id in self._busy
 
-    def _main_menu_keyboard(self, tg_id):
-        return self._build_main_menu(tg_id)
-
-    def _remember_menu(self, tg_id, chat_id, message_id):
-        self._remember_main_menu(tg_id, chat_id, message_id)
-
-    def _remove_inline_keyboard(self, chat_id, message_id):
+    def _set_step_markup(self, chat_id, message_id, markup=None):
         try:
-            self._bot.edit_message_reply_markup(chat_id, message_id, reply_markup=None)
+            self._bot.edit_message_reply_markup(chat_id, message_id, reply_markup=markup)
         except Exception as error:
-            print(f"[HR] Не удалось убрать кнопки шага: {error}")
+            log(f"Не удалось обновить кнопки шага: {error}")
 
     def _unlock(self, tg_id) -> None:
         with self._state_lock:
             self._busy.discard(tg_id)
 
-    def _report_error(self, chat_id, title, error, tg_id=None) -> None:
-        print(f"[OUTREACH] {title}: {error}")
+    def _report_error(self, chat_id, title, error) -> None:
+        log(f"{title}: {error}")
         try:
-            message = self._bot.send_message(
+            self._bot.send_message(
                 chat_id,
                 f"⚠️ {title}:\n<code>{html.escape(str(error))}</code>",
                 parse_mode="HTML",
-                reply_markup=self._main_menu_keyboard(tg_id) if tg_id is not None else None,
             )
         except Exception as send_error:
-            print(f"[OUTREACH] Не удалось отправить сообщение об ошибке: {send_error}")
-            return
+            log(f"Не удалось отправить сообщение об ошибке: {send_error}")
 
-        if tg_id is not None:
-            self._remember_menu(tg_id, chat_id, message.message_id)
-
-    def _edit_quietly(self, text, chat_id, message_id, markup) -> None:
+    def _edit_quietly(self, text, chat_id, message_id, markup=None) -> None:
         try:
             self._bot.edit_message_text(
                 text, chat_id, message_id, parse_mode="HTML", reply_markup=markup
             )
         except Exception as error:
-            print(f"[OUTREACH] Не удалось обновить сообщение: {error}")
+            log(f"Не удалось обновить сообщение: {error}")
 
 
-def register_outreach_callbacks(bot, service, browser_lock, build_main_menu, remember_main_menu):
-    OutreachFlow(bot, service, browser_lock, build_main_menu, remember_main_menu).register()
+def register_outreach_callbacks(bot, service, browser_lock):
+    OutreachFlow(bot, service, browser_lock).register()

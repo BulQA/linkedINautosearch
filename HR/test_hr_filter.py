@@ -37,17 +37,27 @@ def test_strong_suffix_is_georgian(hr_filter, name):
     assert hr_filter.has_georgian_surname(contact(name))
 
 
-@pytest.mark.parametrize("name", ["John Smith", "Anna Ivanova", "Maria Garcia"])
-def test_foreign_surname_is_not_georgian(hr_filter, name):
+@pytest.mark.parametrize("name", ["John Smith", "Anna Ivanova", "Vitalii Pavlenko"])
+def test_unmatched_surname_is_rejected(hr_filter, name):
     assert not hr_filter.has_georgian_surname(contact(name))
 
 
+@pytest.mark.parametrize("name", [
+    "Nino Gamsakhurdia", "Nino Todua", "Marika Jinjolava", "Nino Maia",
+    "Nino Chikovani", "Nino Ioseliani", "Nino Khevsuri", "Nino Tsereteli",
+    "Maria Garcia", "Anna Mariani",
+])
+def test_latin_suffix_needs_no_location_but_still_requires_hr_title(hr_filter, name):
+    assert hr_filter.is_target(contact(name, "Head Of Human Resources Department"))
+    assert not hr_filter.is_target(contact(name, "Software Engineer"))
+
+
 def test_weak_suffix_without_georgia_context_is_rejected(hr_filter):
-    assert not hr_filter.has_georgian_surname(contact("Anna Mariani"))
+    assert not hr_filter.has_georgian_surname(contact("Марика Джинджолава"))
 
 
 def test_weak_suffix_with_georgia_location_is_accepted(hr_filter):
-    assert hr_filter.has_georgian_surname(contact("Nino Maia", location="Tbilisi, Georgia"))
+    assert hr_filter.has_georgian_surname(contact("Марика Джинджолава", location="Tbilisi, Georgia"))
 
 
 def test_georgian_script_weak_suffix_is_accepted_without_location(hr_filter):

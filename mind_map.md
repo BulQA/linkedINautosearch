@@ -397,7 +397,8 @@ mindmap
 **Импорты:**
 - `from core.db import get_site`
 - `from dataclasses import dataclass`
-- `from HR.outreach_config import DAILY_MESSAGE_LIMIT, PREVIEW_CONTACTS_COUNT`
+- `from HR.outreach_config import DAILY_MESSAGE_LIMIT, MAX_TEMPLATE_LENGTH, ROLLING_WINDOW_HOURS`
+- `from core.notifications import info_keyboard, send_info`
 - `from HR.outreach_db import STATUS_SENT`
 - `from HR.outreach_models import render_message, validate_template`
 - `from HR.outreach_service import STOP_BLOCKED, STOP_BY_USER`
@@ -407,12 +408,12 @@ mindmap
 
 **Функции и классы:**
 - `Draft (класс без методов)`
-- `OutreachFlow: __init__(), register(), _on_start(), _ask_template(), _on_template(), _scan(), _build_preview(), _confirm_keyboard(), _template_keyboard(), _on_confirm(), _send(), _send.show_progress(), _build_summary(), _stop_keyboard(), _on_cancel_template(), _on_cancel_draft(), _on_stop(), _try_lock(), _is_busy(), _main_menu_keyboard(), _remember_menu(), _remove_inline_keyboard(), _unlock(), _report_error(), _edit_quietly()`
 - `OutreachFlow.__init__()`
 - `OutreachFlow.register()`
 - `OutreachFlow._on_start()`
 - `OutreachFlow._ask_template()`
 - `OutreachFlow._on_template()`
+- `OutreachFlow._scan_animation()`
 - `OutreachFlow._scan()`
 - `OutreachFlow._build_preview()`
 - `OutreachFlow._confirm_keyboard()`
@@ -427,9 +428,7 @@ mindmap
 - `OutreachFlow._on_stop()`
 - `OutreachFlow._try_lock()`
 - `OutreachFlow._is_busy()`
-- `OutreachFlow._main_menu_keyboard()`
-- `OutreachFlow._remember_menu()`
-- `OutreachFlow._remove_inline_keyboard()`
+- `OutreachFlow._set_step_markup()`
 - `OutreachFlow._unlock()`
 - `OutreachFlow._report_error()`
 - `OutreachFlow._edit_quietly()`

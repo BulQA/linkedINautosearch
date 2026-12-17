@@ -4,14 +4,14 @@ CONNECTIONS_URL = "https://www.linkedin.com/mynetwork/invite-connect/connections
 
 # Лимиты безопасности: чем агрессивнее рассылка, тем выше риск блокировки аккаунта.
 DAILY_MESSAGE_LIMIT = 20
-ROLLING_WINDOW_SECONDS = 24 * 3600
+ROLLING_WINDOW_HOURS = 24
+ROLLING_WINDOW_SECONDS = ROLLING_WINDOW_HOURS * 3600
 
 # Скан списка контактов.
 MAX_SCROLL_ROUNDS = 60
 STAGNANT_ROUNDS_TO_STOP = 3
 
 MAX_TEMPLATE_LENGTH = 1000
-PREVIEW_CONTACTS_COUNT = 10
 
 # Текстовые элементы существующих сообщений в открытом окне переписки LinkedIn.
 # Composer намеренно не включён: он есть и в новом пустом чате.

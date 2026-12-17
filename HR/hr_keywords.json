@@ -1,12 +1,12 @@
 {
   "surname_suffixes": {
     "strong": {
-      "latin": ["dze", "shvili", "svili"],
+      "latin": ["dze", "shvili", "svili", "ia", "ua", "ava", "aia", "ani", "iani", "uri", "eli"],
       "georgian": ["ძე", "შვილი", "ია", "უა", "ავა", "აია", "ანი", "იანი", "ური", "ელი"],
       "cyrillic": ["дзе", "швили"]
     },
     "weak": {
-      "latin": ["ia", "ua", "ava", "aia", "ani", "iani", "uri", "eli"],
+      "latin": [],
       "cyrillic": ["ия", "уа", "ава", "аия", "ани", "ури", "ели"]
     }
   },

@@ -7,7 +7,9 @@ import threading
 
 from tinydb import TinyDB, Query
 from cryptography.fernet import Fernet
+from core.console import log
 from core.config import PASSWORD_KEY
+from vacancies.locators import canonical_job_link, job_id_from_link
 
 DB_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "database.json")
 
@@ -31,7 +33,7 @@ def ensure_db_integrity():
     """
 
     if not os.path.exists(DB_FILE):
-        print("⚠️ БД отсутствует — создаю новую.")
+        log("⚠️ БД отсутствует — создаю новую.")
 
         with open(DB_FILE, "w", encoding="utf-8") as f:
             f.write(
@@ -57,7 +59,7 @@ def ensure_db_integrity():
                 raise ValueError("invalid structure")
 
     except Exception:
-        print("⚠️ Поврежденная БД — пересоздаю database.json")
+        log("⚠️ Поврежденная БД — пересоздаю database.json")
 
         with open(DB_FILE, "w", encoding="utf-8") as f:
             f.write(
@@ -223,7 +225,7 @@ def get_sent_links(tg_id: int):
         fresh = [
             e
             for e in user.get("sent_links", [])
-            if now - e.get("time", 0) < VACANCY_TTL
+            if 0 <= now - e.get("time", 0) < VACANCY_TTL
         ]
 
         if len(fresh) != len(user.get("sent_links", [])):
@@ -249,15 +251,15 @@ def add_sent_links(tg_id: int, links: list):
 
         fresh = get_sent_links(tg_id)
 
-        existing = {
-            e["link"]: e["time"]
-            for e in fresh
-        }
+        existing = {}
+        for entry in fresh:
+            key = canonical_job_link(entry["link"])
+            existing[key] = max(existing.get(key, 0), entry["time"])
 
         for link in links:
 
             if link:
-                existing[link] = now
+                existing[canonical_job_link(link)] = now
 
         users_table.update(
             {
@@ -631,13 +633,8 @@ def reset_user_session(
         tg_id: int
 ):
     with db_lock:
-        users_table.update(
-            {
-                "sent_links": []
-            },
-            UserQuery.tg_id == tg_id
-        )
-
+        # /start сохраняет действующую историю уведомлений пользователя.
+        get_sent_links(tg_id)
         move_fresh_to_archive()
         cleanup_archive()
 
@@ -655,42 +652,39 @@ def _vacancy_key(job: dict):
     title = job.get("title")
     company = job.get("company")
 
-    if not title or not company:
+    if not title or not company or title.strip() in ("", "—") or company.strip() in ("", "—"):
         return None
 
     return (title, company)
 
 
-def _build_dedup_index(*tables) -> dict:
-    """
-    Строит индекс уже сохранённых вакансий ОДИН РАЗ за вызов
-    save_fresh_vacancies, вместо того чтобы гонять table.all()
-    заново на каждую входящую вакансию (было O(n * m), стало O(n + m)).
-    """
-    job_ids = set()
-    links = set()
-    title_company_pairs = set()
+def _vacancy_keys(job):
+    link = canonical_job_link(job.get("link"))
+    job_id = job.get("job_id") or job_id_from_link(link)
+    if job_id:
+        yield "id", str(job_id)
+    if link:
+        yield "link", link
+    pair = _vacancy_key(job)
+    if pair:
+        yield "title_company", pair
 
+
+def _index_vacancy(index, record):
+    for key in _vacancy_keys(record):
+        index.setdefault(key, record)
+
+
+def _build_dedup_index(*tables) -> dict:
+    index = {}
     for table in tables:
         for record in table.all():
+            _index_vacancy(index, record)
+    return index
 
-            job_id = record.get("job_id")
-            if job_id:
-                job_ids.add(job_id)
 
-            link = record.get("link")
-            if link:
-                links.add(link)
-
-            key = _vacancy_key(record)
-            if key:
-                title_company_pairs.add(key)
-
-    return {
-        "job_ids": job_ids,
-        "links": links,
-        "title_company_pairs": title_company_pairs,
-    }
+def _matching_record(job, index):
+    return next((index[key] for key in _vacancy_keys(job) if key in index), None)
 
 
 def _is_duplicate(job: dict, index: dict) -> bool:
@@ -705,19 +699,7 @@ def _is_duplicate(job: dict, index: dict) -> bool:
     ту же вакансию с новым job_id/трекинг-ссылкой — по старым
     правилам она проходила бы как "новая".
     """
-    job_id = job.get("job_id")
-    if job_id and job_id in index["job_ids"]:
-        return True
-
-    link = job.get("link")
-    if link and link in index["links"]:
-        return True
-
-    key = _vacancy_key(job)
-    if key and key in index["title_company_pairs"]:
-        return True
-
-    return False
+    return _matching_record(job, index) is not None
 
 
 def vacancy_exists(table, job: dict) -> bool:
@@ -733,6 +715,7 @@ def vacancy_exists(table, job: dict) -> bool:
 
 def fresh_vacancy_exists(job: dict):
     with db_lock:
+        move_fresh_to_archive()
         return vacancy_exists(
             fresh_vacancies_table,
             job
@@ -741,6 +724,8 @@ def fresh_vacancy_exists(job: dict):
 
 def archive_vacancy_exists(job: dict):
     with db_lock:
+        move_fresh_to_archive()
+        cleanup_archive()
         return vacancy_exists(
             archive_vacancies_table,
             job
@@ -754,6 +739,7 @@ def save_fresh_vacancies(jobs: list):
             return []
 
         now = time.time()
+        move_fresh_to_archive(now=now)
 
         saved = []
 
@@ -770,21 +756,19 @@ def save_fresh_vacancies(jobs: list):
 
         for job in jobs:
 
-            print(
+            log(
                 f"[CHECK] "
                 f"{job.get('title')} | "
                 f"{job.get('company')} | "
                 f"{job.get('link')}"
             )
 
-            job_id = job.get("job_id")
-            link = job.get("link")
+            link = canonical_job_link(job.get("link"))
+            job_id = job.get("job_id") or job_id_from_link(link)
 
-            # Дубликат — либо уже есть в БД (Fresh/Archive), либо уже
-            # встретился раньше в этом же батче парсинга (индекс общий
-            # и пополняется ниже по ходу обработки batch'а).
+            # Индекс содержит свежие вакансии и уже добавленные записи этой пачки.
             if _is_duplicate(job, index):
-                print(
+                log(
                     f"[DUPLICATE] "
                     f"{job.get('title')} | "
                     f"{job.get('company')}"
@@ -803,7 +787,7 @@ def save_fresh_vacancies(jobs: list):
 
             fresh_vacancies_table.insert(record)
 
-            print(
+            log(
                 f"[INSERT] "
                 f"{record.get('title')} | "
                 f"{record.get('company')}"
@@ -813,71 +797,74 @@ def save_fresh_vacancies(jobs: list):
 
             # Дополняем индекс новой записью, чтобы следующие вакансии
             # из этого же батча тоже сверялись с уже сохранённой.
-            if job_id:
-                index["job_ids"].add(job_id)
-
-            if link:
-                index["links"].add(link)
-
-            key = _vacancy_key(record)
-            if key:
-                index["title_company_pairs"].add(key)
+            _index_vacancy(index, record)
 
         return saved
 
+
+def matching_fresh_vacancies(jobs: list) -> list:
+    """Уникальные свежие вакансии этого поиска, включая найденные ранее другим пользователем."""
+    with db_lock:
+        move_fresh_to_archive()
+        index = _build_dedup_index(fresh_vacancies_table)
+        matches = {}
+        for job in jobs:
+            record = _matching_record(job, index)
+            if record is not None:
+                matches[record.doc_id] = record
+        return list(matches.values())
+
+
 def get_fresh_vacancies():
     with db_lock:
+        move_fresh_to_archive()
         return fresh_vacancies_table.all()
+
 
 def get_archive_vacancies():
     with db_lock:
+        move_fresh_to_archive()
+        cleanup_archive()
         return archive_vacancies_table.all()
 
-def move_fresh_to_archive():
+
+def move_fresh_to_archive(*, now=None):
     with db_lock:
+        if now is None:
+            now = time.time()
+        expired = [
+            job for job in fresh_vacancies_table.all()
+            if now - job.get("created_at", now) >= FRESH_VACANCY_TTL
+        ]
+        if not expired:
+            return []
 
-        now = time.time()
+        # Просроченная запись архива не должна поглотить следующую публикацию.
+        cleanup_archive(now=now)
+        index = _build_dedup_index(archive_vacancies_table)
+        additions = []
+        for job in expired:
+            if not _is_duplicate(job, index):
+                archived = dict(job, archived_at=now)
+                additions.append(archived)
+                _index_vacancy(index, archived)
+        if additions:
+            archive_vacancies_table.insert_multiple(additions)
+        fresh_vacancies_table.remove(doc_ids=[job.doc_id for job in expired])
+        return expired
 
-        moved = []
 
-        for job in fresh_vacancies_table.all():
-
-            created_at = job.get("created_at", now)
-
-            if now - created_at < FRESH_VACANCY_TTL:
-                continue
-
-            if not archive_vacancy_exists(job):
-
-                archived = dict(job)
-                archived["archived_at"] = now
-
-                archive_vacancies_table.insert(
-                    archived
-                )
-
-            fresh_vacancies_table.remove(
-                doc_ids=[job.doc_id]
-            )
-
-            moved.append(job)
-
-        return moved
-
-def cleanup_archive():
+def cleanup_archive(*, now=None):
     with db_lock:
+        if now is None:
+            now = time.time()
+        expired = [
+            job.doc_id for job in archive_vacancies_table.all()
+            if now - job.get("archived_at", now) >= ARCHIVE_VACANCY_TTL
+        ]
+        if expired:
+            archive_vacancies_table.remove(doc_ids=expired)
 
-        now = time.time()
-
-        for job in archive_vacancies_table.all():
-
-            archived_at = job.get("archived_at", now)
-
-            if now - archived_at >= ARCHIVE_VACANCY_TTL:
-
-                archive_vacancies_table.remove(
-                    doc_ids=[job.doc_id]
-                )
 
 def get_fresh_vacancies_count():
     """
@@ -887,6 +874,4 @@ def get_fresh_vacancies_count():
     чтобы число всегда совпадало с тем, что вернёт get_fresh_vacancies()
     (и, соответственно, с тем, что увидит пользователь по клику на кнопку).
     """
-    with db_lock:
-        move_fresh_to_archive()
-        return len(fresh_vacancies_table)
+    return len(get_fresh_vacancies())

@@ -260,6 +260,7 @@ def test_opens_full_page_messaging_and_selects_only_first_degree_contact(monkeyp
     field, dialog, composer = Mock(), Mock(), Mock()
     field.is_displayed.return_value = True
     first = Mock(text="Nino Beridze • 1-й")
+    first.find_element.return_value.find_elements.return_value = []
     third = Mock(text="Nino Beridze • 3-й и выше")
     pill = Mock(text="Nino Beridze")
     dialog.find_elements.return_value = [pill]
@@ -290,6 +291,104 @@ def test_recipient_search_rejects_ambiguous_first_degree_names():
 
     for option in options:
         option.find_element.assert_not_called()
+
+
+@pytest.mark.parametrize("label", [
+    "Mariam\u00a0Tskitishvili · 1‑й", "Mariam Tskitishvili\n•\n1st\nHR",
+    "Mariam Tskitishvili\n1-й", "Mariam Tskitishvili • 1-ლი",
+])
+def test_first_degree_label_variants(label):
+    assert message_sender._first_degree_name(label) == "mariam tskitishvili"
+
+
+@pytest.mark.parametrize("label", [
+    "Mariam Gordeziani · 1-й", "Mariam Tskitishvili • 2-й", "Mariam Tskitishvili",
+])
+def test_search_does_not_click_wrong_or_unverified_recipient(label):
+    option = Mock(text=label)
+    driver = Mock()
+    driver.find_elements.return_value = [option]
+    assert not message_sender._select_recipient(driver, "mariam tskitishvili")
+    option.find_element.assert_not_called()
+
+
+def test_search_rejects_same_name_with_different_profile():
+    label = Mock(text="Mariam Tskitishvili · 1-й")
+    row = label.find_element.return_value
+    link = Mock()
+    link.get_attribute.return_value = "https://www.linkedin.com/in/other"
+    row.find_elements.return_value = [link]
+    driver = Mock()
+    driver.find_elements.return_value = [label]
+    with pytest.raises(message_sender.MessageSendError, match="другой профиль"):
+        message_sender._select_recipient(driver, "mariam tskitishvili", "https://linkedin.com/in/mariam")
+    row.click.assert_not_called()
+
+
+@pytest.mark.parametrize("names", [
+    ["Mariam Gordeziani"], ["Mariam Tskitishvili", "Mariam Gordeziani"], [],
+])
+def test_missing_wrong_or_multiple_recipients_prevent_sending(monkeypatch, names):
+    contact = Contact("Mariam Tskitishvili", "https://www.linkedin.com/in/mariam")
+    dialog, box = Mock(), Mock()
+    dialog.find_elements.return_value = [Mock(tag_name="span", text=name) for name in names]
+    monkeypatch.setattr(message_sender, "_open_message_composer", lambda *_: (dialog, box))
+    monkeypatch.setattr(message_sender, "_has_existing_conversation", lambda *_: False)
+    monkeypatch.setattr(message_sender, "_wait_for_composer_text", lambda *_: True)
+    monkeypatch.setattr(message_sender, "random_sleep", lambda *_: None)
+    click = Mock()
+    monkeypatch.setattr(message_sender, "_click_send_button", click)
+    with pytest.raises(message_sender.MessageSendError):
+        message_sender.send_message(Mock(), {}, contact, "Hi")
+    click.assert_not_called()
+
+
+@pytest.mark.parametrize("stage, expected", [
+    ("field", "поиск поля получателя"),
+    ("options", "поиск точного совпадения"),
+    ("dialog", "подтверждение адресата"),
+])
+def test_timeout_identifies_exact_stage(monkeypatch, capsys, stage, expected):
+    contact = Contact("Nino Beridze", "https://www.linkedin.com/in/nino")
+    driver = Mock(current_url=message_sender.COMPOSE_URL)
+    driver.find_element.return_value.is_displayed.return_value = stage != "field"
+    driver.find_elements.return_value = []
+    monkeypatch.setattr(message_sender, "ELEMENT_WAIT_SECONDS", 0)
+    monkeypatch.setattr(message_sender, "_select_recipient", lambda *_: stage == "dialog")
+    with pytest.raises(message_sender.MessageSendError, match=expected):
+        message_sender.has_existing_conversation(driver, DEFAULT_LOCATORS, contact)
+    output = capsys.readouterr().out
+    assert expected in output
+    assert "6/6" not in output
+    assert "Предыдущих сообщений нет" not in output
+
+
+@pytest.mark.parametrize("state", ["busy", "unreadable"])
+def test_unavailable_history_does_not_mean_new_conversation(monkeypatch, state):
+    contact = Contact("Nino Beridze", "https://www.linkedin.com/in/nino")
+    driver = Mock(current_url=message_sender.COMPOSE_URL)
+    dialog, box = Mock(), Mock()
+    busy = Mock()
+    busy.is_displayed.return_value = False
+    busy.get_dom_attribute.return_value = "true"
+
+    def find(_by, selector):
+        if selector == message_sender.HISTORY_LOADING:
+            return [busy] if state == "busy" else []
+        if selector in message_sender.MESSAGE_HISTORY_SELECTORS:
+            if state == "unreadable":
+                raise message_sender.StaleElementReferenceException()
+            return []
+        return [Mock(text=contact.full_name, tag_name="span")]
+
+    dialog.find_elements.side_effect = find
+    monkeypatch.setattr(message_sender, "_open_message_composer", lambda *_: (dialog, box))
+    monkeypatch.setattr(message_sender, "ELEMENT_WAIT_SECONDS", 0)
+    monkeypatch.setattr(message_sender, "HISTORY_SETTLE_SECONDS", 0)
+    with pytest.raises(message_sender.ConversationCheckError, match="прочитать историю"):
+        message_sender.send_message(driver, DEFAULT_LOCATORS, contact, "Hi")
+    box.click.assert_not_called()
+    box.send_keys.assert_not_called()
 
 
 def test_click_send_button_uses_enabled_configured_locator(monkeypatch):
@@ -359,6 +458,7 @@ def test_send_message_returns_success_only_after_history_confirmation(
 ):
     contact = Contact("Nino Beridze", "https://linkedin.com/in/nino")
     dialog, message_box = Mock(), Mock()
+    dialog.find_elements.return_value = [Mock(tag_name="span", text=contact.full_name)]
     monkeypatch.setattr(
         message_sender, "_open_message_composer", lambda *_: (dialog, message_box)
     )

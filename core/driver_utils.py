@@ -24,13 +24,93 @@ import subprocess
 import time
 
 import undetected_chromedriver as uc
+from selenium.common.exceptions import InvalidSessionIdException, NoSuchWindowException, TimeoutException
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.support.ui import WebDriverWait
+from urllib3.exceptions import MaxRetryError, ProtocolError, ReadTimeoutError
+
+from core.console import log
+from core.driver_cache import resolve_driver_path
+
+
+PAGE_TIMEOUT = 30
+COMMAND_TIMEOUT = 40
+BROWSER_FAILURES = (
+    NoSuchWindowException, InvalidSessionIdException, TimeoutException,
+    ReadTimeoutError, MaxRetryError, ProtocolError,
+)
+
+
+def _quit_safely(driver):
+    try:
+        driver.quit()
+    except Exception as error:
+        log(f"Ошибка закрытия Chrome: {error}")
+
+
+def open_authenticated_browser(factory, authenticate, tg_id, **options):
+    """Retry only startup authentication, before any browser work is dispatched."""
+    for attempt in range(2):
+        driver = None
+        try:
+            driver = factory(**options)
+            return driver, authenticate(driver, tg_id)
+        except BaseException as error:
+            if driver is not None:
+                _quit_safely(driver)
+            if not isinstance(error, BROWSER_FAILURES):
+                raise
+            stage = "запуск Chrome" if driver is None else "авторизация"
+            log(f"Сбой ({stage}, попытка {attempt + 1}/2): {type(error).__name__}")
+            if attempt:
+                if isinstance(error, (NoSuchWindowException, InvalidSessionIdException)):
+                    reason = "Chrome потерял рабочую вкладку или соединение с браузером."
+                else:
+                    reason = "ChromeDriver не ответил вовремя или прервал соединение."
+                raise RuntimeError(
+                    f"{reason} Этап проверки — {stage}. Обе попытки завершились ошибкой. "
+                    "Повторите операцию через меню бота."
+                ) from error
+            log("Перезапускаю Chrome с чистым профилем (1/1).", flush=True)
+
+
+def open_working_tab(driver, timeout=5):
+    """Оставляем пустую вкладку на случай закрытия рабочей во время входа."""
+    def select_window(browser):
+        for handle in browser.window_handles:
+            try:
+                browser.switch_to.window(handle)
+                if browser.execute_script("return document.readyState") in ("interactive", "complete"):
+                    return True
+            except NoSuchWindowException:
+                continue
+        return False
+
+    # Текущая вкладка может уже исчезнуть. Запрашиваем список у всей сессии.
+    WebDriverWait(driver, timeout, poll_frequency=0.2, ignored_exceptions=(NoSuchWindowException,)).until(
+        select_window, "Chrome не предоставил доступное окно."
+    )
+    driver.switch_to.new_window("tab")
+    if driver.execute_script("return location.href") != "about:blank":
+        raise NoSuchWindowException("Chrome не открыл пустую рабочую вкладку.")
 
 
 class _ChromeDriver(uc.Chrome):
     _quit_complete = False
+
+    def __init__(self, **kwargs):
+        try:
+            super().__init__(**kwargs)
+        except BaseException:
+            _quit_safely(self)
+            raise
+
+    def start_session(self, capabilities=None, browser_profile=None):
+        # Ограничиваем и саму команду создания сессии до первого driver.get().
+        self.command_executor.client_config.timeout = COMMAND_TIMEOUT
+        return super().start_session(capabilities, browser_profile)
 
     def quit(self):
         if self._quit_complete:
@@ -52,28 +132,9 @@ class _ChromeDriver(uc.Chrome):
 # ======================== ИНИЦИАЛИЗАЦИЯ ДРАЙВЕРА ========================
 
 def init_driver(headless=False):
-    """
-    Инициализация драйвера с undetected-chromedriver.
-
-    ВАЖНО: переведено с обычного selenium.webdriver.Chrome() + ручного
-    mask_script (Object.defineProperty на navigator.webdriver/plugins/platform,
-    подмена window.chrome, удаление $cdc_ переменных). Диагностика показала:
-    тот же аккаунт в обычном браузере открывался нормально, а Selenium-сессия
-    стабильно получала чекпоинт при переходе на страницу вакансий — значит,
-    LinkedIn детектит автоматизацию глубже, чем через свойства navigator,
-    которые правил mask_script. undetected-chromedriver патчит сам бинарник
-    chromedriver и убирает эти следы на уровне, недоступном для JS-инъекций.
-
-    Args:
-        headless: bool - использовать headless режим (по умолчанию False)
-    """
-    print(">>> init_driver() CALLED <<<")
-
+    """Запускает Chrome с временным профилем и проверяет рабочую вкладку."""
     chrome_version = get_chrome_major_version()
-    print(f">>> chrome_version = {chrome_version}")
-
-    print("\n================= ИНИЦИАЛИЗАЦИЯ ДРАЙВЕРА (UNDETECTED-CHROMEDRIVER) =================")
-    print(f"🔧 Запуск undetected-chromedriver (headless={headless})...")
+    log(f"Запуск Chrome (headless={headless})...", flush=True)
 
     options = uc.ChromeOptions()
 
@@ -87,8 +148,8 @@ def init_driver(headless=False):
     width, height = get_random_window_size()
     options.add_argument(f"--window-size={width},{height}")
 
-    user_agent = get_random_user_agent()
-    options.add_argument(f"user-agent={user_agent}")
+    # UC передаёт позиционные аргументы напрямую в Chrome как URL.
+    options.add_argument("about:blank")
 
     # Уведомления/геолокацию/медиа блокируем — это обычное дело даже у живых
     # пользователей. Плюс отключаем встроенный менеджер паролей Chrome, чтобы
@@ -111,34 +172,21 @@ def init_driver(headless=False):
 
     options.set_capability("goog:loggingPrefs", {"browser": "ALL"})
 
-    # ---------------------------------------------------------
-    # Автоматически определяем установленную версию Google Chrome
-    # и передаём её в undetected-chromedriver.
-    # Это предотвращает ситуацию, когда UC пытается использовать
-    # ChromeDriver другого major-релиза.
-    # ---------------------------------------------------------
-    if chrome_version is not None:
-        print(f"✔ Использую Chrome major version: {chrome_version}")
-        driver = _ChromeDriver(
-            options=options,
-            version_main=chrome_version,
-        )
-    else:
-        print("⚠ Не удалось определить версию Chrome. Использую автоопределение UC.")
-        driver = _ChromeDriver(options=options)
-
-    driver.set_script_timeout(5)
-    driver.implicitly_wait(2)
-
-    actual_version = driver.capabilities.get("browserVersion", "unknown")
-
-    print("✔ Драйвер инициализирован (undetected-chromedriver)")
-    print(f"   • Browser version: {actual_version}")
-    print(f"   • User-Agent: {user_agent}")
-    print(f"   • Размер окна: {width}x{height}")
-    print(f"   • Headless режим: {headless}\n")
-
-    return driver
+    driver = _ChromeDriver(
+        options=options, version_main=chrome_version or 0,
+        driver_executable_path=resolve_driver_path(chrome_version),
+    )
+    try:
+        driver.set_page_load_timeout(PAGE_TIMEOUT)
+        driver.set_script_timeout(5)
+        driver.implicitly_wait(2)
+        open_working_tab(driver)
+        version = driver.capabilities.get("browserVersion", "unknown")
+        log(f"Chrome {version}: рабочая вкладка готова.", flush=True)
+        return driver
+    except BaseException:
+        _quit_safely(driver)
+        raise
 
 
 # ======================== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ========================
@@ -148,23 +196,8 @@ def random_sleep(min_seconds=0.5, max_seconds=3.0):
     time.sleep(random.uniform(min_seconds, max_seconds))
 
 
-def get_random_user_agent():
-    """
-    Стабильный User-Agent (НЕ случайный между запусками).
-
-    Раньше здесь был random.choice() из списка, включавшего Firefox UA — при
-    этом реально запускается Chrome через chromedriver, и JS-движок/WebGL/
-    Canvas-отпечаток всё равно выдавали Chrome. Плюс один и тот же li_at
-    "приходил" каждый раз с другого устройства (разный UA + разный размер
-    окна) — типичный признак угона/шеринга сессии для систем безопасности,
-    что и провоцировало чекпоинт сразу после логина. Теперь отпечаток
-    фиксирован.
-    """
-    return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-
-
 def get_random_window_size():
-    """Стабильный размер окна (НЕ случайный между запусками) — см. get_random_user_agent()."""
+    """Стабильный размер окна между запусками."""
     return 1387, 882
 
 
@@ -184,16 +217,17 @@ def get_chrome_major_version():
                 ["reg", "query", key, "/v", "version"],
                 stderr=subprocess.DEVNULL,
                 text=True,
+                timeout=3,
             )
             match = re.search(r"(\d+)\.", output)
             if match:
                 version = int(match.group(1))
-                print(f"✔ Обнаружен Google Chrome {version}")
+                log(f"✔ Обнаружен Google Chrome {version}")
                 return version
         except Exception:
             continue
 
-    print("⚠ Не удалось определить версию Google Chrome.")
+    log("⚠ Не удалось определить версию Google Chrome.")
     return None
 
 
@@ -202,9 +236,9 @@ def check_for_captcha(driver):
     try:
         captcha = driver.find_element(By.CSS_SELECTOR, "iframe[title*='captcha'], iframe[src*='captcha']")
         if captcha and captcha.is_displayed():
-            print("\n[PARSER] ⚠ Обнаружена капча!")
-            print("[PARSER] Пожалуйста, решите капчу вручную в открытом окне браузера...")
-            print("[PARSER] После решения нажмите Enter для продолжения...")
+            log("\n⚠ Обнаружена капча!")
+            log("Пожалуйста, решите капчу вручную в открытом окне браузера...")
+            log("После решения нажмите Enter для продолжения...")
             input()
             return True
     except Exception:
@@ -299,4 +333,4 @@ def emulate_human_behavior(driver, intensity="medium"):
         random_sleep(0.5, 2.0)
 
     except Exception as e:
-        print(f"[PARSER] Ошибка при эмуляции поведения: {e}")
+        log(f"Ошибка при эмуляции поведения: {e}")

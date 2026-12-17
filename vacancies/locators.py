@@ -26,6 +26,8 @@ import json
 import os
 import re
 
+from core.console import log
+
 # ------------------------------------------------------------------
 # Стратегия componentkey: у новой (2026) разметки авторизованной ленты
 # вакансий у карточки нет <a href="...jobs/view/...">, вместо этого
@@ -33,7 +35,24 @@ import re
 # Ссылку на вакансию в этом случае не извлекаем, а строим сами по id.
 # ------------------------------------------------------------------
 JOB_CARD_COMPONENTKEY_PREFIX = "job-card-component-ref-"
+JOB_COMPONENT_SELECTOR = f"[componentkey^='{JOB_CARD_COMPONENTKEY_PREFIX}']"
 JOB_VIEW_URL_TEMPLATE = "https://www.linkedin.com/jobs/view/{job_id}/"
+
+
+def job_id_from_link(link: str | None) -> str | None:
+    """ID из ссылки LinkedIn, включая /jobs/view/<название>-<id> и параметры трекинга."""
+    match = re.fullmatch(
+        r"(?:https?://(?:[\w-]+\.)*linkedin\.com)?/jobs/view/(?:[^/?#]+-)?(\d+)/?(?:[?#].*)?",
+        (link or "").strip(), re.IGNORECASE,
+    )
+    return match.group(1) if match else None
+
+
+def canonical_job_link(link: str | None) -> str:
+    job_id = job_id_from_link(link)
+    if job_id:
+        return JOB_VIEW_URL_TEMPLATE.format(job_id=job_id)
+    return (link or "").strip()
 
 
 def extract_job_id_from_componentkey(componentkey_value):
@@ -63,6 +82,7 @@ DEFAULT_LOCATORS = {
         "active": "div.job-card-container",
 
         "candidates": [
+            JOB_COMPONENT_SELECTOR,
             "div.job-card-container",
             "[class*='job-card-container']",
 
@@ -73,6 +93,12 @@ DEFAULT_LOCATORS = {
             # гостевая версия LinkedIn
             "div.job-search-card",
         ],
+    },
+
+    "no_results_banner": {
+        "by": "css",
+        "active": "div.jobs-search-no-results-banner",
+        "candidates": ["[class*='jobs-search-no-results-banner']"],
     },
 
     "card_container": {
@@ -188,7 +214,7 @@ def load_locators() -> dict:
     создаёт его из DEFAULT_LOCATORS.
     """
     if not os.path.exists(CONFIG_FILE):
-        print(f"[LOCATORS] Файл {CONFIG_FILE} не найден — создаю с дефолтными значениями.")
+        log(f"Файл {CONFIG_FILE} не найден — создаю с дефолтными значениями.")
         save_locators(DEFAULT_LOCATORS)
         return json.loads(json.dumps(DEFAULT_LOCATORS))
 
@@ -207,7 +233,7 @@ def load_locators() -> dict:
             save_locators(data)
         return data
     except Exception as e:
-        print(f"[LOCATORS] Ошибка чтения {CONFIG_FILE}: {e}. Пересоздаю из дефолтов.")
+        log(f"Ошибка чтения {CONFIG_FILE}: {e}. Пересоздаю из дефолтов.")
         save_locators(DEFAULT_LOCATORS)
         return json.loads(json.dumps(DEFAULT_LOCATORS))
 
@@ -217,7 +243,7 @@ def save_locators(data: dict) -> None:
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        print(f"[LOCATORS] Не удалось сохранить {CONFIG_FILE}: {e}")
+        log(f"Не удалось сохранить {CONFIG_FILE}: {e}")
 
 
 def candidate_list(locators: dict, key: str) -> list:

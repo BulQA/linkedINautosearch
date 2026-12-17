@@ -18,6 +18,16 @@ def test_existing_conversation_is_considered_contacted(monkeypatch, tmp_path):
     database.close()
 
 
+def test_confirmed_send_takes_priority_over_conversation(monkeypatch, tmp_path):
+    with TinyDB(tmp_path / "outreach.json") as database:
+        monkeypatch.setattr(outreach_db, "outreach_table", database.table("outreach_log"))
+        contact = Contact("Nino Beridze", "https://linkedin.com/in/nino")
+        outreach_db.record_outreach(42, contact, outreach_db.STATUS_EXISTING_CONVERSATION)
+        outreach_db.record_outreach(42, contact, outreach_db.STATUS_SENT, verified=True)
+        outreach_db.record_outreach(42, contact, outreach_db.STATUS_EXISTING_CONVERSATION)
+        assert outreach_db.get_contacted_statuses(42) == {contact.profile_url: outreach_db.STATUS_SENT}
+
+
 def test_only_successful_sends_count_toward_daily_limit(monkeypatch, tmp_path):
     database = TinyDB(tmp_path / "outreach.json")
     monkeypatch.setattr(outreach_db, "outreach_table", database.table("outreach_log"))
@@ -62,6 +72,19 @@ def test_failed_contact_can_be_rechecked(monkeypatch, tmp_path):
 
     assert not outreach_db.was_contacted(42, contact.profile_url)
     database.close()
+
+
+def test_queuing_for_retry_preserves_check_error_until_the_chat_is_read(monkeypatch, tmp_path):
+    with TinyDB(tmp_path / "outreach.json") as database:
+        monkeypatch.setattr(outreach_db, "outreach_table", database.table("outreach_log"))
+        contact = Contact("Pending", "https://linkedin.com/in/pending")
+        outreach_db.record_outreach(42, contact, outreach_db.STATUS_FAILED)
+        outreach_db.save_candidates(42, [contact])
+        assert outreach_db.get_cached_candidates(42) == [contact]
+        assert outreach_db.get_profile_counts(42)[outreach_db.STATUS_FAILED] == 1
+        outreach_db.record_outreach(42, contact, outreach_db.STATUS_EXISTING_CONVERSATION)
+        assert not outreach_db.get_cached_candidates(42)
+        assert outreach_db.get_profile_counts(42)[outreach_db.STATUS_FAILED] == 0
 
 
 def test_cached_candidates_return_only_latest_pending_state(monkeypatch, tmp_path):

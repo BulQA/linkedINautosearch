@@ -3,15 +3,14 @@ import time
 from telebot import types
 
 from core.bot_shared import remember_main_menu
+from core.notifications import info_keyboard, send_info
 
 from core.db import (
     clear_site_data,
-    cleanup_archive,
     get_archive_vacancies,
     get_fresh_vacancies,
     get_site,
     get_user,
-    move_fresh_to_archive,
     set_auto_search,
 )
 
@@ -20,6 +19,12 @@ from core.db import (
 # ================================
 
 def register_delete_callbacks(bot, build_sites_keyboard):
+    def restore_menu(tg_id, chat_id, message_id):
+        bot.edit_message_text(
+            "Главное меню", chat_id, message_id, reply_markup=build_sites_keyboard(tg_id)
+        )
+        remember_main_menu(tg_id, chat_id, message_id)
+
     @bot.callback_query_handler(func=lambda c: c.data.startswith("del_"))
     def delete_site_data_request(call):
         tg_id = call.from_user.id
@@ -65,27 +70,15 @@ def register_delete_callbacks(bot, build_sites_keyboard):
 
         clear_site_data(tg_id, site)
 
-        bot.edit_message_text(
-            f"🗑 Данные сайта *{site}* успешно удалены.",
-            chat_id,
-            msg_id,
-            reply_markup=build_sites_keyboard(tg_id),
-            parse_mode="Markdown"
-        )
-        remember_main_menu(tg_id, chat_id, msg_id)
+        restore_menu(tg_id, chat_id, msg_id)
+        send_info(bot, chat_id, f"🗑 Данные сайта {site} успешно удалены.")
 
     @bot.callback_query_handler(func=lambda c: c.data == "cancel_delete")
     def delete_cancel(call):
         tg_id = call.from_user.id
         bot.answer_callback_query(call.id, "Отменено.")
 
-        bot.edit_message_text(
-            "Удаление отменено.",
-            call.message.chat.id,
-            call.message.message_id,
-            reply_markup=build_sites_keyboard(tg_id)
-        )
-        remember_main_menu(tg_id, call.message.chat.id, call.message.message_id)
+        restore_menu(tg_id, call.message.chat.id, call.message.message_id)
 
 
 # ================================
@@ -224,15 +217,12 @@ def _fetch_fresh_jobs(tg_id):
     # Это тот же источник данных, что используется для счётчика
     # в кнопке "🆕 Свежие вакансии (N)" (см. get_fresh_vacancies_count),
     # поэтому число на кнопке всегда совпадает с тем, что покажется по клику.
-    move_fresh_to_archive()
     return get_fresh_vacancies()
 
 
 def _fetch_archive_jobs(tg_id):
     # Актуализируем Archive перед показом: переносим просроченные
     # из Fresh и чистим саму Archive от записей старше её TTL.
-    move_fresh_to_archive()
-    cleanup_archive()
     return get_archive_vacancies()
 
 
@@ -275,11 +265,10 @@ def register_latest_jobs_callback(bot, viewer_open):
 # ================================
 #  LOGIN / PASSWORD / SEARCH CALLBACKS
 # ================================
-def register_search_callbacks(bot, build_sites_keyboard, ask_password, add_site, get_user, init_user, enqueue_parse_task):
+def register_search_callbacks(bot, ask_password, add_site, get_user, init_user, enqueue_parse_task):
     # ----- CANCEL LOGIN -----
     @bot.callback_query_handler(func=lambda c: c.data == "cancel_login")
     def cancel_login(call):
-        tg_id = call.from_user.id
         chat_id = call.message.chat.id
         bot.answer_callback_query(call.id)
         bot.clear_step_handler_by_chat_id(chat_id)
@@ -288,7 +277,7 @@ def register_search_callbacks(bot, build_sites_keyboard, ask_password, add_site,
             "❌ Авторизация отменена.",
             chat_id,
             call.message.message_id,
-            reply_markup=build_sites_keyboard(tg_id)
+            reply_markup=info_keyboard(),
         )
 
     # ----- SELECT SITE -----
@@ -347,7 +336,8 @@ def register_search_callbacks(bot, build_sites_keyboard, ask_password, add_site,
             return
 
         queued = enqueue_parse_task(chat_id, tg_id, from_auto=False)
-        bot.send_message(
+        send_info(
+            bot,
             chat_id,
             "🔍 Начинаю поиск вакансий…" if queued else "⏳ Поиск уже выполняется, подождите."
         )

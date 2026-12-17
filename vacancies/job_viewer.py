@@ -18,10 +18,14 @@ live) определяет вызывающий код.
 отрисовка карточки, состояние просмотра) — забота этого класса.
 """
 
+import html
 import threading
 import time
 
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from core.console import log
+from core.notifications import send_info
 
 
 class JobViewer:
@@ -41,7 +45,7 @@ class JobViewer:
         откуда jobs взялись.
         """
         if not jobs:
-            self.bot.send_message(chat_id, "⚠️ Вакансий нет.")
+            send_info(self.bot, chat_id, "⚠️ Вакансий нет.")
             return
 
         self.sessions[tg_id] = {
@@ -107,6 +111,7 @@ class JobViewer:
             func=lambda c: c.data in (
                 "job_prev",
                 "job_next",
+                "job_pos",
                 "job_close",
             )
         )
@@ -118,7 +123,7 @@ class JobViewer:
             self.bot.answer_callback_query(call.id)
             data = self.sessions.get(tg_id)
 
-            if not data:
+            if not data or data["msg_id"] != call.message.message_id or call.data == "job_pos":
                 return
 
             # В live-режиме data["jobs"] обновляется фоновым _live_viewer_loop
@@ -156,12 +161,15 @@ class JobViewer:
     # ======================== ВНУТРЕННЯЯ ЛОГИКА ========================
 
     def _format_job(self, job, pos):
+        def field(name):
+            return html.escape(str(job.get(name) or "—"))
+
         return (
-            f"💼 <b>{job['title']}</b>\n\n"
-            f"🏢 <b>{job['company']}</b>\n\n"
-            f"📍 {job['location']}\n\n"
-            f"🕒 {job['posted']}\n\n"
-            f"🔗 <a href=\"{job['link']}\">Открыть вакансию</a>\n"
+            f"💼 <b>{field('title')}</b>\n\n"
+            f"🏢 <b>{field('company')}</b>\n\n"
+            f"📍 {field('location')}\n\n"
+            f"🕒 {field('posted')}\n\n"
+            f"🔗 <a href=\"{field('link')}\">Открыть вакансию</a>\n"
             f"📄 <i>{pos}</i>"
         )
 
@@ -201,7 +209,7 @@ class JobViewer:
             jobs = data["jobs"]
 
         if not jobs:
-            self.bot.send_message(chat_id, "⚠️ Вакансий нет.")
+            send_info(self.bot, chat_id, "⚠️ Вакансий нет.")
             return
 
         total = len(jobs)
@@ -240,7 +248,8 @@ class JobViewer:
                 )
 
             except Exception as e:
-                print("Ошибка обновления страницы:", e)
+                log("Ошибка обновления страницы:", e)
+                return
 
         data["index"] = index
 
@@ -278,7 +287,7 @@ class JobViewer:
                         data["index"],
                     )
                 except Exception as e:
-                    print(f"[LIVE_VIEWER] {e}")
+                    log(f"{e}")
 
             if self.live_session_manager.is_finished(tg_id):
                 break

@@ -3,7 +3,8 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 
-from core.driver_utils import init_driver
+from core.console import log
+from core.driver_utils import BROWSER_FAILURES, init_driver
 
 
 # -------------------------------------------------------------
@@ -106,10 +107,10 @@ def try_close_stay_signed_popup(driver):
         )
         driver.execute_script("arguments[0].click();", btn)
         human_sleep(1.2, 0.4)
-        print("✔ Popup 'stay signed in' закрыт")
+        log("✔ Popup 'stay signed in' закрыт")
         return True
     except Exception:
-        print("ℹ Popup не найден — возможно, он не показывался.")
+        log("ℹ Popup не найден — возможно, он не показывался.")
         return False
 
 
@@ -126,13 +127,15 @@ def login_linkedin(driver, login, password):
     """
 
     try:
-        print("[AUTH] Подготовка браузера к авторизации...")
+        log("Подготовка браузера к авторизации...")
 
         #
         # Полностью очищаем старую сессию
         #
         try:
             driver.delete_all_cookies()
+        except BROWSER_FAILURES:
+            raise
         except Exception:
             pass
 
@@ -141,6 +144,8 @@ def login_linkedin(driver, login, password):
                 window.localStorage.clear();
                 window.sessionStorage.clear();
             """)
+        except BROWSER_FAILURES:
+            raise
         except Exception:
             pass
 
@@ -151,6 +156,8 @@ def login_linkedin(driver, login, password):
         try:
             driver.get("https://www.linkedin.com/logout/")
             human_sleep(1.5, 0.5)
+        except BROWSER_FAILURES:
+            raise
         except Exception:
             pass
 
@@ -177,6 +184,8 @@ def login_linkedin(driver, login, password):
                 email_field = driver.find_element(by, selector)
                 if email_field:
                     break
+            except BROWSER_FAILURES:
+                raise
             except Exception:
                 continue
 
@@ -195,11 +204,13 @@ def login_linkedin(driver, login, password):
                 pass_field = driver.find_element(by, selector)
                 if pass_field:
                     break
+            except BROWSER_FAILURES:
+                raise
             except Exception:
                 continue
 
         if email_field is None or pass_field is None:
-            print("[AUTH] Не найдены поля авторизации.")
+            log("Не найдены поля авторизации.")
             return False
 
         email_field.clear()
@@ -230,6 +241,8 @@ def login_linkedin(driver, login, password):
                 login_button = driver.find_element(by, selector)
                 if login_button:
                     break
+            except BROWSER_FAILURES:
+                raise
             except Exception:
                 continue
 
@@ -258,7 +271,7 @@ def login_linkedin(driver, login, password):
                 "/checkpoint/challenge",
                 "/challenge",
             )):
-                print("[AUTH] Требуется подтверждение входа.")
+                log("Требуется подтверждение входа.")
                 return False
 
             if "/feed" in current:
@@ -274,15 +287,17 @@ def login_linkedin(driver, login, password):
         cookies = driver.get_cookies()
 
         if not any(c.get("name") == "li_at" for c in cookies):
-            print("[AUTH] LinkedIn не выдал li_at.")
+            log("LinkedIn не выдал li_at.")
             return False
 
-        print("[AUTH] Авторизация успешно завершена.")
+        log("Авторизация успешно завершена.")
 
         return True
 
+    except BROWSER_FAILURES:
+        raise
     except Exception as e:
-        print(f"[AUTH] Ошибка авторизации: {e}")
+        log(f"Ошибка авторизации: {e}")
         return False
 
 
@@ -302,19 +317,19 @@ def auth_site(login: str, password: str):
         try:
             driver = init_driver()
         except Exception as e:
-            print(f"[AUTH_SITE] Ошибка запуска драйвера: {e}")
+            log(f"Ошибка запуска драйвера: {e}")
             return False, []
 
         ok = login_linkedin(driver, login, password)
 
         if not ok:
-            print("[AUTH_SITE] login_linkedin вернул False")
+            log("login_linkedin вернул False")
             return False, []
 
         try:
             cookies = driver.get_cookies()
         except Exception as e:
-            print(f"[AUTH_SITE] Не удалось получить cookies: {e}")
+            log(f"Не удалось получить cookies: {e}")
             return False, []
 
         IMPORTANT = {"li_at", "JSESSIONID", "bcookie", "lidc", "lang"}
@@ -329,13 +344,13 @@ def auth_site(login: str, password: str):
             filtered.append(c)
 
         if not any(c.get("name") == "li_at" for c in filtered):
-            print("[AUTH_SITE] ❌ li_at отсутствует — авторизация считается неуспешной.")
+            log("❌ li_at отсутствует — авторизация считается неуспешной.")
             return False, []
 
         return True, filtered
 
     except Exception as e:
-        print(f"[AUTH_SITE] Общая ошибка авторизации: {e}")
+        log(f"Общая ошибка авторизации: {e}")
         return False, []
 
     finally:
@@ -343,4 +358,4 @@ def auth_site(login: str, password: str):
             if driver is not None:
                 driver.quit()
         except Exception as e:
-            print(f"[AUTH_SITE] Ошибка при закрытии драйвера: {e}")
+            log(f"Ошибка при закрытии драйвера: {e}")

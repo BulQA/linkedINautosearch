@@ -8,6 +8,7 @@ import time
 
 from urllib.parse import quote
 
+from core.console import log
 from core.config import PROJECT_ROOT
 
 from core.db import (
@@ -20,6 +21,9 @@ from core.driver_utils import (
     check_for_captcha,
     emulate_human_behavior,
     init_driver,
+    BROWSER_FAILURES,
+    open_authenticated_browser,
+    open_working_tab,
     random_sleep,
 )
 
@@ -29,16 +33,18 @@ from core.linkedin_auth import (
 )
 
 from vacancies.locators import (
+    JOB_COMPONENT_SELECTOR,
     JOB_VIEW_URL_TEMPLATE,
     candidate_list,
     extract_job_id_from_componentkey,
+    job_id_from_link,
     load_locators,
 )
 
+from selenium.common.exceptions import NoSuchWindowException, TimeoutException
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
-from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 
@@ -143,13 +149,19 @@ TIME_RANGES = SEARCH_CONFIG["time_ranges"]
 def generate_search_urls():
     """Генерация URL для поиска вакансий"""
     urls = []
+    seen = set()
+    for region_key in POSITIONS.keys() - REGIONS.keys():
+        log(f"Пропуск региона '{region_key}' без geoId, позиций {len(POSITIONS[region_key])}.")
 
     for region_key, region_data in REGIONS.items():
         if region_key not in POSITIONS:
-            print(f"⚠ Пропуск региона '{region_key}' — нет позиций.")
+            log(f"⚠ Пропуск региона '{region_key}' — нет позиций.")
             continue
 
-        geo = region_data["geoId"]
+        geo = region_data.get("geoId")
+        if not geo:
+            log(f"Пропуск региона '{region_key}' без geoId.")
+            continue
 
         for position in POSITIONS[region_key]:
             encoded = quote(position)
@@ -163,6 +175,9 @@ def generate_search_urls():
                     f"&sortBy=R"
                 )
 
+                if url in seen:
+                    continue
+                seen.add(url)
                 urls.append({
                     "region": region_data["label"],
                     "position": position,
@@ -212,33 +227,92 @@ def find_first(scope, locators, key):
 
 
 def has_no_results(driver, locators):
-    """
-    Проверяет наличие блока "Нет подходящих вакансий".
+    """Распознаём явное сообщение LinkedIn, в том числе над рекомендациями."""
+    return driver.execute_script(r"""
+        const visible = el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
+        const headers = document.querySelectorAll('main h1,main h2,main h3,main [role="heading"]');
+        const empty = /^(поиск не дал результатов|нет подходящих вакансий|no matching jobs(?: found)?|no results found|no jobs found)[.!]?$/i;
+        for (const el of headers) {
+            if (visible(el) && empty.test(el.innerText.trim().replace(/\s+/g, ' '))) return true;
+        }
+        for (const selector of arguments[0]) {
+            try {
+                if ([...document.querySelectorAll(selector)].some(visible)) return true;
+            } catch (err) { /* Пробуем следующий селектор. */ }
+        }
+        return false;
+    """, candidate_list(locators, "no_results_banner")) is True
 
-    Использует все кандидаты из locators.py.
-    Возвращает True, если баннер найден.
-    """
 
-    for selector in candidate_list(locators, "no_results_banner"):
-        try:
-            banner = driver.find_element(
-                By.CSS_SELECTOR,
-                selector,
-            )
+def wait_for_job_signal(driver, locators, timeout=12):
+    """Для проверки и самого поиска ждём одни и те же признаки выдачи."""
+    selectors = [JOB_COMPONENT_SELECTOR, *candidate_list(locators, "job_card")]
 
-            if banner.is_displayed():
-                return True
+    def ready(d):
+        return has_no_results(d, locators) or d.execute_script("""
+            return arguments[0].some(s => {
+                try {
+                    return [...document.querySelectorAll(s)].some(el =>
+                        el.innerText?.trim() || el.querySelector('a[aria-label][href]'));
+                } catch (err) { return false; }
+            });
+        """, selectors)
 
-        except Exception:
+    try:
+        return bool(WebDriverWait(driver, timeout).until(ready))
+    except TimeoutException:
+        return False
+
+
+def _component_jobs(driver):
+    """В новой выдаче ID и текст находятся в списке, а ссылка — в отдельной панели."""
+    rows = driver.execute_script(r"""
+        const result = [];
+        const clean = text => (text || '').replace(/\s+/g, ' ').trim();
+        for (const card of document.querySelectorAll(arguments[0])) {
+            const key = card.getAttribute('componentkey');
+            const parent = card.parentElement?.closest(arguments[0]);
+            if (parent?.getAttribute('componentkey') === key) continue;
+            const first = card.querySelector('p');
+            if (!first) continue;
+            // У заголовка есть дублирующая озвучка с пометкой «Выбрано».
+            const visual = first.querySelector('span[aria-hidden="true"]');
+            const title = clean(visual?.innerText) || clean(first.innerText.split('\n').filter(s=>s.trim()).pop());
+            let group = first.parentElement;
+            while (group !== card && group.querySelectorAll('p').length < 2) group = group.parentElement;
+            const fields = [...group.querySelectorAll('p')].map(p => clean(p.innerText));
+            const date = card.querySelector('time')?.innerText ||
+                card.innerText.split('\n').find(t => /^\s*\d+.+(?:назад|ago)\s*$/i.test(t));
+            result.push([key, title, fields[1], fields[2], clean(date)]);
+        }
+        return result;
+    """, JOB_COMPONENT_SELECTOR)
+    jobs = {}
+    for key, title, company, location, posted in rows or []:
+        job_id = extract_job_id_from_componentkey(key)
+        if not job_id or not title or job_id in jobs:
             continue
+        jobs[job_id] = {
+            "job_id": job_id, "title": title, "company": company or "—",
+            "location": location or "—", "posted": posted or "—",
+            "link": JOB_VIEW_URL_TEMPLATE.format(job_id=job_id),
+        }
+    return list(jobs.values())
 
-    return False
-
-
-# ======================== ПАРСИНГ КАРТОЧЕК ========================
 
 def parse_job_cards(driver, locators):
-    """Парсинг карточек вакансий"""
+    """Применяем фильтр QA только после успешного чтения карточек."""
+    jobs = read_job_cards(driver, locators)
+    return [job for job in jobs if is_qa_job(job["title"])]
+
+
+def read_job_cards(driver, locators):
+    """Проверка локаторов использует то же чтение, что и рабочий поиск."""
+    if has_no_results(driver, locators):
+        return []
+    components = _component_jobs(driver)
+    if components:
+        return components
     results = []
 
     try:
@@ -254,13 +328,14 @@ def parse_job_cards(driver, locators):
                     break
 
             except Exception as e:
-                print(
-                    f"[PARSER] Ошибка проверки селектора job_card='{sel}': {e}"
+                log(
+                    f"Ошибка проверки селектора job_card='{sel}': {e}"
                 )
 
         if not cards:
-            print("[PARSER] Не найдено ни одной карточки вакансии")
-            return results
+            if has_no_results(driver, locators):
+                return results
+            raise LookupError("Страница без карточек и без подтверждения пустой выдачи")
 
         # Если нашли контейнер вместо карточек
         if used_selector == "[class*='jobs-search-result']":
@@ -269,10 +344,11 @@ def parse_job_cards(driver, locators):
                     By.CSS_SELECTOR,
                     ".job-card-container"
                 )
+                cards = real_cards or cards
 
             except Exception as e:
-                print(
-                    f"[PARSER] Не удалось получить реальные карточки: {e}"
+                log(
+                    f"Не удалось получить реальные карточки: {e}"
                 )
 
 
@@ -283,15 +359,16 @@ def parse_job_cards(driver, locators):
                     By.CSS_SELECTOR,
                     ".job-card-container"
                 )
+                cards = inner_cards or cards
             except Exception:
                 pass
 
 
     except Exception as e:
-        print(
-            f"[PARSER] Критическая ошибка при поиске карточек: {e}"
+        log(
+            f"Критическая ошибка при поиске карточек: {e}"
         )
-        return results
+        raise
 
     for li in cards:
 
@@ -362,7 +439,7 @@ def parse_job_cards(driver, locators):
 
 
             except Exception as e:
-                print(
+                log(
                     "[TITLE PARSE ERROR]",
                     e
                 )
@@ -411,14 +488,10 @@ def parse_job_cards(driver, locators):
             ):
                 continue
 
-        if not href or not title:
-            continue
-
-        # ==========================
-        # QA FILTER
-        # ==========================
-
-        if not is_qa_job(title):
+        if not title:
+            title_el = find_first(card, locators, "title_text")
+            title = " ".join(title_el.text.split()) if title_el else None
+        if not title or not job_id_from_link(href):
             continue
 
         # ==========================
@@ -519,6 +592,7 @@ def parse_job_cards(driver, locators):
 
         results.append(
             {
+                "job_id": job_id_from_link(href),
                 "title": title,
                 "company": company,
                 "location": location,
@@ -527,6 +601,8 @@ def parse_job_cards(driver, locators):
             }
         )
 
+    if not results:
+        raise LookupError("Карточки найдены, но нет ни одной с названием и ссылкой")
     return results
 
 
@@ -541,18 +617,33 @@ def apply_cookies(driver, cookies):
         False - если требуется повторная авторизация.
     """
     if not cookies:
-        print("[PARSER] Cookies отсутствуют.")
+        log("Cookies отсутствуют.")
         return False
 
+    try:
+        return _apply_cookies_once(driver, cookies)
+    except NoSuchWindowException:
+        # Повторяем с первой навигации: часть cookies уже могла быть записана.
+        log("Рабочая вкладка закрыта. Открываю новую в той же сессии.", flush=True)
+        open_working_tab(driver)
+        return _apply_cookies_once(driver, cookies)
+
+
+def _apply_cookies_once(driver, cookies):
+    stage = "открытие LinkedIn"
     try:
         driver.get("https://www.linkedin.com/")
         random_sleep(2.0, 3.0)
 
+        stage = "очистка cookies"
         try:
             driver.delete_all_cookies()
+        except BROWSER_FAILURES:
+            raise
         except Exception:
             pass
 
+        stage = "установка cookies"
         applied = 0
 
         for cookie in cookies:
@@ -564,7 +655,7 @@ def apply_cookies(driver, cookies):
             if "expiry" in c:
                 try:
                     c["expiry"] = int(c["expiry"])
-                except Exception:
+                except (TypeError, ValueError, OverflowError):
                     c.pop("expiry", None)
 
             domain = c.get("domain", "")
@@ -574,34 +665,41 @@ def apply_cookies(driver, cookies):
             try:
                 driver.add_cookie(c)
                 applied += 1
+            except BROWSER_FAILURES:
+                raise
             except Exception as e:
-                print(f"[PARSER] Cookie '{c.get('name')}' пропущена: {e}")
+                log(f"Cookie '{c.get('name')}' пропущена: {e}")
 
         if applied == 0:
-            print("[PARSER] Не удалось применить ни одной cookie.")
+            log("Не удалось применить ни одной cookie.")
             return False
 
+        stage = "открытие ленты"
         driver.get("https://www.linkedin.com/feed/")
         random_sleep(3.0, 4.0)
 
+        stage = "проверка авторизации"
         current = driver.current_url.lower()
 
         if any(x in current for x in ("/login", "/checkpoint", "/challenge", "/authwall")):
-            print("[PARSER] LinkedIn отклонил cookies.")
+            log("LinkedIn отклонил cookies.")
             return False
 
         current_cookies = driver.get_cookies()
         li_at = next((c for c in current_cookies if c.get("name") == "li_at"), None)
 
         if li_at is None:
-            print("[PARSER] li_at отсутствует.")
+            log("li_at отсутствует.")
             return False
 
-        print("[PARSER] ✔ Авторизация по cookies успешна.")
+        log(f"✔ Применено cookies: {applied}. Найдена cookie li_at.")
         return True
 
+    except BROWSER_FAILURES as error:
+        log(f"Сбой браузера на этапе «{stage}»: {type(error).__name__}", flush=True)
+        raise
     except Exception as e:
-        print(f"[PARSER] Ошибка применения cookies: {e}")
+        log(f"Ошибка применения cookies: {e}")
         return False
 
 
@@ -628,7 +726,7 @@ def ensure_linkedin_session(tg_id):
     if any(c.get("name") == "li_at" for c in cookies):
         return cookies
 
-    print("[PARSER] li_at отсутствует. Выполняю автоматическую авторизацию...")
+    log("li_at отсутствует. Выполняю автоматическую авторизацию...")
 
     login = site.get("login")
     password = site.get("password")
@@ -645,7 +743,7 @@ def ensure_linkedin_session(tg_id):
     update_cookies(tg_id, "linkedin", cookies)
     set_linked(tg_id, "linkedin", True)
 
-    print("[PARSER] ✔ Cookies успешно обновлены.")
+    log("✔ Cookies успешно обновлены.")
 
     return cookies
 
@@ -672,24 +770,29 @@ def ensure_authenticated(driver, tg_id):
     cookies = site.get("cookies") or []
 
     if cookies:
-        print("[PARSER] Попытка авторизации по cookies...")
+        log("Пробую войти по сохранённым cookies...")
 
         try:
             if apply_cookies(driver, cookies):
-                print("[PARSER] ✔ Авторизация по cookies успешна.")
+                log("✔ Авторизация по cookies успешна.")
 
+                fresh = cookies
                 try:
                     fresh = driver.get_cookies()
                     update_cookies(tg_id=tg_id, site_name="linkedin", cookies=fresh)
+                except BROWSER_FAILURES:
+                    raise
                 except Exception as e:
-                    print("[PARSER] Не удалось обновить cookies в БД:", e)
+                    log("Не удалось обновить cookies в БД:", e)
 
                 return fresh
 
+        except BROWSER_FAILURES:
+            raise
         except Exception as e:
-            print(f"[PARSER] Авторизация по cookies завершилась ошибкой: {e}")
+            log(f"Авторизация по cookies завершилась ошибкой: {e}")
 
-    print("[PARSER] Выполняю вход по логину и паролю...")
+    log("Выполняю вход по логину и паролю...")
 
     ok = login_linkedin(driver, login, password)
 
@@ -698,14 +801,16 @@ def ensure_authenticated(driver, tg_id):
 
     try:
         new_cookies = driver.get_cookies()
+    except BROWSER_FAILURES:
+        raise
     except Exception as e:
         raise RuntimeError(f"[PARSER] Не удалось получить cookies после авторизации: {e}")
 
     try:
         update_cookies(tg_id=tg_id, site_name="linkedin", cookies=new_cookies)
-        print("[PARSER] ✔ Новые cookies сохранены в БД.")
+        log("✔ Новые cookies сохранены в БД.")
     except Exception as e:
-        print(f"[PARSER] Не удалось сохранить cookies в БД: {e}")
+        log(f"Не удалось сохранить cookies в БД: {e}")
 
     return new_cookies
 
@@ -731,24 +836,27 @@ def run_linkedin_job_search(
     """
 
     locators = load_locators()
-    driver = init_driver(headless=headless)
+    driver = None
 
     live_session_manager.start(tg_id)
 
     try:
-        cookies = ensure_authenticated(driver, tg_id)
+        driver, cookies = open_authenticated_browser(
+            init_driver, ensure_authenticated, tg_id, headless=headless
+        )
 
         urls = generate_search_urls()
         all_jobs = []
+        completed = 0
 
-        print("\n🔎 Начинаю обход LinkedIn...\n")
+        log(f"🔎 Уникальных поисковых запросов LinkedIn: {len(urls)}")
 
         for idx, search in enumerate(urls, 1):
 
             url = search["url"]
 
-            print(
-                f"➡ [{idx}/{len(urls)}] {search['position']} ({search['region']})"
+            log(
+                f"➡ [{idx}/{len(urls)}] {search['position']} ({search['region']}, {search['tpr']})"
             )
 
             retry_count = 0
@@ -772,46 +880,21 @@ def run_linkedin_job_search(
                     # то карточек здесь уже не будет.
                     #
                     if has_no_results(driver, locators):
-                        print("   ⚠ LinkedIn сообщает: Нет совпадений по запросу.")
+                        log("   ⚠ LinkedIn сообщает: Нет совпадений по запросу.")
                         success = True
                         break
 
-                    job_card_selector = candidate_list(
-                        locators,
-                        "job_card"
-                    )[0]
-
-                    try:
-                        WebDriverWait(driver, 10).until(
-                            EC.presence_of_element_located(
-                                (
-                                    By.CSS_SELECTOR,
-                                    job_card_selector,
-                                )
-                            )
-                        )
-                    except Exception:
-                        pass
-
+                    wait_for_job_signal(driver, locators, timeout=10)
                     jobs = parse_job_cards(driver, locators)
 
                     if jobs:
-                        # Live-сессия больше не пополняется здесь "сырыми"
-                        # карточками — среди
-                        # них полно дублей (одна и та же вакансия всплывает
-                        # в нескольких из 72 комбинаций позиция+регион,
-                        # плюс сюда же попадают вакансии, уже сохранённые
-                        # в fresh_vacancies на прошлых прогонах). Открытому
-                        # live-вьюверу должны попадать только вакансии,
-                        # реально признанные новыми — этим занимается
-                        # колбэк on_jobs (см. bot.py: on_jobs_batch), который
-                        # знает результат дедупликации против БД.
+                        # В live-сессию записи добавляет on_jobs после проверки дублей.
                         if on_jobs:
                             on_jobs(jobs)
 
                         all_jobs.extend(jobs)
 
-                    print(f"   ✔ Найдено {len(jobs)} вакансий")
+                    log(f"   ✔ Карточек после фильтра QA: {len(jobs)}")
 
                     success = True
 
@@ -821,7 +904,7 @@ def run_linkedin_job_search(
 
                     retry_count += 1
 
-                    print(
+                    log(
                         f"   ❌ Ошибка ({retry_count}/{max_retries}): {str(e)[:150]}"
                     )
 
@@ -831,15 +914,21 @@ def run_linkedin_job_search(
 
                         if retry_count == 2:
                             driver.quit()
-                            driver = init_driver(headless=headless)
-                            cookies = ensure_authenticated(driver, tg_id)
+                            driver = None
+                            driver, cookies = open_authenticated_browser(
+                                init_driver, ensure_authenticated, tg_id, headless=headless
+                            )
 
+            if success:
+                completed += 1
             if idx < len(urls):
                 time.sleep(random.randint(5, 15))
 
-        print(f"\n✔ Собрано вакансий: {len(all_jobs)}")
+        log(f"Завершено запросов: {completed}/{len(urls)}. Карточек QA с повторами: {len(all_jobs)}")
 
         live_session_manager.finish(tg_id)
+        if not completed:
+            return {"error": "Нет успешно выполненных запросов LinkedIn."}
 
         try:
             updated_cookies = driver.get_cookies()
@@ -848,6 +937,8 @@ def run_linkedin_job_search(
 
         return {
             "items": all_jobs,
+            "requests_completed": completed,
+            "requests_total": len(urls),
             "cookies": updated_cookies,
         }
 
@@ -856,7 +947,8 @@ def run_linkedin_job_search(
         raise
 
     finally:
-        driver.quit()
+        if driver is not None:
+            driver.quit()
 
 
 # ======================== ТОЧКА ВХОДА ДЛЯ ТЕСТИРОВАНИЯ ========================
@@ -864,7 +956,7 @@ def run_linkedin_job_search(
 if __name__ == "__main__":
     from vacancies.live_jobs import LiveSessionManager
 
-    print("Запуск парсера в тестовом режиме...")
+    log("Запуск парсера в тестовом режиме...")
 
     TEST_TG_ID = 7851460842  # замени при необходимости на свой Telegram ID
 
@@ -875,5 +967,5 @@ if __name__ == "__main__":
         max_retries=2,
     )
 
-    print("\nРезультаты парсинга:")
-    print(json.dumps(result, indent=2, ensure_ascii=False)[:1000])
+    log("\nРезультаты парсинга:")
+    log(json.dumps(result, indent=2, ensure_ascii=False)[:1000])

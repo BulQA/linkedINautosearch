@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import time
 import threading
 import traceback
@@ -9,6 +10,8 @@ from dotenv import load_dotenv
 
 from telebot import TeleBot, types
 
+from core.console import log
+from core.notifications import register_info_callback, send_info
 from core.bot_shared import (
     AUTO_SEARCH_INTERVAL,
     remember_main_menu,
@@ -34,12 +37,12 @@ from vacancies.job_viewer import JobViewer
 from core.db import (
     add_sent_links,
     add_site,
-    get_fresh_vacancies,
     get_sent_links,
     get_site,
     get_user,
     get_users_with_auto_search,
     init_user,
+    matching_fresh_vacancies,
     reset_user_session,
     save_fresh_vacancies,
     move_fresh_to_archive,
@@ -57,6 +60,7 @@ from HR.outreach_service import OutreachService
 from core.linkedin_parser import run_linkedin_job_search
 from core.locator_watchdog import check_and_fix_locators
 from vacancies.live_jobs import live_session_manager
+from vacancies.locators import canonical_job_link
 
 # ======================== НАСТРОЙКИ ========================
 
@@ -69,7 +73,7 @@ if not BOT_TOKEN:
 bot = TeleBot(BOT_TOKEN)
 job_viewer = JobViewer(bot, live_session_manager)
 
-print("🤖 Бoт запущен. Ждём /start ...")
+log("🤖 Бот запущен. Ждём /start ...")
 
 EMAIL_REGEX = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 
@@ -80,7 +84,7 @@ parsing_lock = threading.Lock()
 
 # tg_id, для которых задача уже стоит в очереди либо выполняется прямо
 # сейчас. Нужно, чтобы enqueue_parse_task() не плодил дубликаты: один
-# полный прогон по 72 позициям может идти 20-40+ минут, а auto_search_loop
+# полный прогон по всем запросам может идти дольше интервала, а auto_search_loop
 # и ручной "🔍 Найти вакансии" могут захотеть поставить в очередь ЕЩЁ
 # одну задачу для того же пользователя, пока предыдущая ещё не закончилась
 # (parsing_lock лишь гарантирует, что физически не запустятся два браузера
@@ -124,18 +128,18 @@ def safe_delete(chat_id, msg_id):
 # ======================== ФИЛЬТР УНИКАЛЬНЫХ ВАКАНСИЙ ========================
 
 def filter_unique_jobs(tg_id, jobs):
+    """Отбираем вакансии пользователя. Сохраняем ссылки только после ответа Telegram."""
     sent = get_sent_links(tg_id)
-    sent_links = {e["link"] for e in sent}
+    sent_links = {canonical_job_link(e["link"]) for e in sent}
 
     unique = []
     for job in jobs:
-        link = job.get("link")
+        link = canonical_job_link(job.get("link"))
         if not link or link in sent_links:
             continue
         sent_links.add(link)
         unique.append(job)
 
-    add_sent_links(tg_id, [job["link"] for job in unique])
     return unique
 
 
@@ -354,7 +358,7 @@ def finalize_auth(message, site, login, pass_msg_id):
     tg_id = message.from_user.id
     chat_id = message.chat.id
 
-    print(f"[FINALIZE_AUTH] tg_id={tg_id}, site={site}, msg_id={message.message_id}")
+    log(f"tg_id={tg_id}, site={site}, msg_id={message.message_id}")
 
     bot.clear_step_handler_by_chat_id(chat_id)
 
@@ -397,7 +401,7 @@ def finalize_auth(message, site, login, pass_msg_id):
                 ok, cookies = auth_site(login, password)
             except Exception as e:
                 flag[0] = False
-                traceback.print_exc()
+                log(traceback.format_exc().rstrip(), file=sys.stderr)
                 bot.send_message(
                     chat_id,
                     f"⚠️ Внутренняя ошибка авторизации:\n<code>{e}</code>",
@@ -413,28 +417,26 @@ def finalize_auth(message, site, login, pass_msg_id):
 
         if not ok:
             set_linked(tg_id, site, False)
-            menu_msg = bot.send_message(
+            bot.send_message(
                 chat_id,
                 "❌ <b>Ошибка входа.</b>\nПроверь логин/пароль или попробуй позже.",
                 parse_mode="HTML",
-                reply_markup=build_sites_keyboard(tg_id)
             )
-            remember_main_menu(tg_id, chat_id, menu_msg.message_id)
             return
 
         update_cookies(tg_id, site, cookies)
         set_linked(tg_id, site, True)
 
-        menu_msg = bot.send_message(
+        refresh_main_menu_markup(tg_id)
+        send_info(
+            bot,
             chat_id,
             "✨ <b>Авторизация успешна!</b>",
             parse_mode="HTML",
-            reply_markup=build_sites_keyboard(tg_id)
         )
-        remember_main_menu(tg_id, chat_id, menu_msg.message_id)
 
     except Exception as e:
-        traceback.print_exc()
+        log(traceback.format_exc().rstrip(), file=sys.stderr)
         bot.send_message(
             chat_id,
             f"🔥 Критическая ошибка в finalize_auth:\n<code>{e}</code>",
@@ -450,6 +452,7 @@ def finalize_auth(message, site, login, pass_msg_id):
 
 # ======================== РЕГИСТРАЦИЯ CALLBACKS ========================
 
+register_info_callback(bot)
 
 register_delete_callbacks(
     bot,
@@ -465,7 +468,6 @@ job_viewer.register_callbacks()
 
 register_search_callbacks(
     bot,
-    build_sites_keyboard,
     ask_password,
     add_site,
     get_user,
@@ -491,8 +493,6 @@ register_outreach_callbacks(
     bot,
     OutreachService(HrContactFilter(load_filter_config())),
     parsing_lock,
-    build_sites_keyboard,
-    remember_main_menu,
 )
 
 
@@ -507,43 +507,18 @@ def run_search_async(chat_id, tg_id, from_auto=False):
     """
 
     if not from_auto:
-        bot.send_message(chat_id, "🔍 Запускаю поиск вакансий...")
+        send_info(bot, chat_id, "🔍 Запускаю поиск вакансий...")
 
-    # ------------------------------------------------------------
-    # Вакансии сохраняются в БД ИНКРЕМЕНТАЛЬНО — сразу по мере того,
-    # как каждая из 72 комбинаций (позиция + регион) отдаёт свою пачку
-    # карточек, а не одним save() в самом конце прогона.
-    #
-    # Раньше save_fresh_vacancies(raw_jobs) вызывался только после того,
-    # как run_linkedin_job_search проходил ВСЕ 72 комбинации целиком —
-    # это может занимать 20-40+ минут. Если где-то в середине прогона
-    # вылетало необработанное исключение, всё найденное до этого момента
-    # терялось: оно жило только в локальной переменной all_jobs внутри
-    # linkedin_parser.py и никогда не попадало в database.json.
-    #
-    # Теперь каждая пачка сохраняется сразу через колбэк on_jobs — даже
-    # если парсер упадёт на 50-й позиции, первые 49 уже будут целы в БД.
-    # ------------------------------------------------------------
-    db_new_jobs = []
+    # Сохраняем каждую пачку сразу. В live-сессии видны добавления в общую БД.
+    inserted = 0
 
     def on_jobs_batch(jobs):
+        nonlocal inserted
         saved = save_fresh_vacancies(jobs)
 
         if saved:
-            db_new_jobs.extend(saved)
-
-            # Пополняем live-сессию ТОЛЬКО тем, что реально признано новым
-            # (прошло дедупликацию в save_fresh_vacancies), а не сырой
-            # пачкой карточек с этой страницы. Как только список в
-            # live-сессии вырастет, JobViewer увидит изменение
-            # длины через get_jobs(tg_id), а JobViewer сам обновит страницу,
-            # так что открытый у пользователя live-вьювер обновится
-            # немедленно — без необходимости закрывать и открывать заново.
+            inserted += len(saved)
             live_session_manager.append(tg_id, saved)
-
-            # Глобальный счётчик свежих вакансий вырос прямо сейчас —
-            # обновляем кнопку "🆕 Свежие вакансии (N)" во всех открытых
-            # меню, не дожидаясь конца всего прогона по 72 позициям.
             refresh_all_main_menus()
 
     try:
@@ -562,13 +537,13 @@ def run_search_async(chat_id, tg_id, from_auto=False):
         )
         return
 
-    if isinstance(res, dict) and "error" in res:
+    if not isinstance(res, dict) or "error" in res:
         bot.send_message(chat_id, "⚠️ Ошибка загрузки вакансий.")
         return
 
-    raw_jobs = res.get("items", []) if isinstance(res, dict) else []
+    raw_jobs = res.get("items", [])
 
-    updated_cookies = res.get("cookies") if isinstance(res, dict) else None
+    updated_cookies = res.get("cookies")
 
     if updated_cookies and any(
             c.get("name") == "li_at" for c in updated_cookies
@@ -579,65 +554,41 @@ def run_search_async(chat_id, tg_id, from_auto=False):
             updated_cookies,
         )
 
-        print(
-            f"[QUEUE] ✔ Куки LinkedIn для {tg_id} обновлены."
+        log(
+            f"✔ Куки LinkedIn для {tg_id} обновлены."
         )
 
-    # db_new_jobs уже собран инкрементально колбэком on_jobs_batch выше.
-    # Повторно сохранять raw_jobs целиком не нужно: все эти вакансии уже
-    # в Fresh, и save_fresh_vacancies() просто вернула бы пустой список
-    # (все они были бы засчитаны дубликатами относительно самих себя).
-
-    # Обслуживание БД: переносим просроченные вакансии из Fresh в Archive
-    # и чистим Archive от записей старше ARCHIVE_VACANCY_TTL.
-    move_fresh_to_archive()
+    # В выдачу могли попасть вакансии, уже сохранённые при поиске другого пользователя.
+    matched = matching_fresh_vacancies(raw_jobs)
+    jobs_for_user = filter_unique_jobs(tg_id, matched)
     cleanup_archive()
-
-    # Ещё раз обновляем меню на всякий случай: move_fresh_to_archive()
-    # мог уменьшить счётчик (протухшие вакансии ушли в архив), а
-    # обновления из on_jobs_batch выше видели только рост числа.
     refresh_all_main_menus()
-
-    # ВАЖНО: обновляем last_search_ts сразу после УСПЕШНОГО завершения
-    # прогона — независимо от того, нашлось ли что-то НОВОЕ конкретно
-    # для этого пользователя (jobs_for_user ниже). Раньше это делалось
-    # только внутри блока "нашлись новые вакансии", и если очередной
-    # 90-минутный прогон целиком состоял из дублей (например, LinkedIn
-    # просто не выдал ничего нового), last_search_ts не сдвигался —
-    # тогда auto_search_loop видел "прошло >= 90 минут" на КАЖДОЙ своей
-    # 60-секундной проверке и запускал новый полный прогон по всем 72
-    # позициям заново, без остановки. Это и объясняет частые повторные
-    # "[AUTO] Запуск авто-поиска" в логах, которых быть не должно.
     update_last_search_ts(
         tg_id,
         "linkedin",
         time.time(),
     )
 
-    jobs_for_user = filter_unique_jobs(
-        tg_id,
-        db_new_jobs,
-    )
+    log(f"Карточек QA с повторами: {len(raw_jobs)}")
+    log(f"Уникальных свежих вакансий из этого поиска: {len(matched)}")
+    log(f"Добавлено в общую базу за этот поиск: {inserted}")
+    log(f"Вакансий для уведомления пользователя: {len(jobs_for_user)}")
 
-    print(f"[JOBS] Всего: {len(raw_jobs)}")
-    print(f"[JOBS] Новых в БД: {len(db_new_jobs)}")
-    print(f"[JOBS] Новых пользователю: {len(jobs_for_user)}")
-
+    completed = res.get("requests_completed", 0)
+    total = res.get("requests_total", 0)
+    partial = f"⚠️ Выполнено запросов: {completed}/{total}.\n" if completed < total else ""
     if not jobs_for_user:
-
         if not from_auto:
-            bot.send_message(
-                chat_id,
-                "⚠️ Новых вакансий нет."
-            )
-
+            send_info(bot, chat_id, partial + "Новых вакансий в проверенных результатах нет.")
         return
 
-    bot.send_message(
+    send_info(
+        bot,
         chat_id,
-        f"✨ Найдено {len(jobs_for_user)} новых вакансий по LinkedIn.\n\n"
+        partial + f"✨ Новых вакансий LinkedIn для вас: {len(jobs_for_user)}.\n\n"
         "Они уже доступны в разделе «🆕 Свежие вакансии»."
     )
+    add_sent_links(tg_id, [job["link"] for job in jobs_for_user])
 
 
 # ======================== РАБОТНИК ОЧЕРЕДИ ========================
@@ -660,28 +611,28 @@ def parse_worker():
             site = get_site(tg_id, "linkedin")
 
             if not site or not site.get("is_linked"):
-                print(f"[QUEUE] Skip {tg_id}: LinkedIn не привязан.")
+                log(f"Skip {tg_id}: LinkedIn не привязан.")
                 continue
 
             cookies = site.get("cookies", [])
 
-            print(f"[QUEUE] Проверяю локаторы для {tg_id}...")
+            log(f"Проверяю локаторы для {tg_id}...")
 
             try:
                 locators_ok = check_and_fix_locators(cookies)
 
             except Exception as e:
 
-                traceback.print_exc()
+                log(traceback.format_exc().rstrip(), file=sys.stderr)
 
-                print(f"[QUEUE] Ошибка проверки локаторов: {e}")
+                log(f"Ошибка проверки локаторов: {e}")
 
                 locators_ok = False
 
             if not locators_ok:
 
-                print(
-                    "[QUEUE] Не удалось автоматически восстановить локаторы."
+                log(
+                    "Не удалось автоматически восстановить локаторы."
                 )
 
                 if not from_auto:
@@ -699,8 +650,8 @@ def parse_worker():
 
             with parsing_lock:
 
-                print(
-                    f"[QUEUE] Старт парсинга пользователя {tg_id}"
+                log(
+                    f"Старт парсинга пользователя {tg_id}"
                 )
 
                 run_search_async(
@@ -711,9 +662,9 @@ def parse_worker():
 
         except Exception as e:
 
-            print(f"[QUEUE] Ошибка: {e}")
+            log(f"Ошибка: {e}")
 
-            traceback.print_exc()
+            log(traceback.format_exc().rstrip(), file=sys.stderr)
 
         finally:
 
@@ -726,39 +677,33 @@ def parse_worker():
 
 # ======================== АВТОПОИСК 24/7 ========================
 
+def enqueue_due_auto_searches():
+    """При запуске и в фоне интервал отсчитывается от последнего успешного поиска."""
+    now = time.time()
+    for tg_id in get_users_with_auto_search("linkedin"):
+        site = get_site(tg_id, "linkedin")
+        if not site or not site.get("is_linked"):
+            continue
+        last_ts = site.get("last_search_ts", 0)
+        if last_ts and now - last_ts < AUTO_SEARCH_INTERVAL:
+            continue
+        if enqueue_parse_task(tg_id, tg_id, from_auto=True):
+            log(f"Автопоиск поставлен в очередь для {tg_id}")
+
+
 def auto_search_loop():
+    previous_count = None
     while True:
-
         try:
-
-            now = time.time()
-
-            tg_ids = get_users_with_auto_search("linkedin")
-
-            for tg_id in tg_ids:
-
-                site = get_site(tg_id, "linkedin")
-
-                if not site:
-                    continue
-
-                if not site.get("is_linked"):
-                    continue
-
-                last_ts = site.get("last_search_ts", 0)
-
-                if now - last_ts >= AUTO_SEARCH_INTERVAL:
-                    print(f"[AUTO] Запуск авто-поиска -> {tg_id}")
-
-                    enqueue_parse_task(
-                        tg_id,
-                        tg_id,
-                        from_auto=True,
-                    )
-
+            # Первая проверка выполняется сразу после старта процесса.
+            count = get_fresh_vacancies_count()
+            if previous_count is not None and previous_count != count:
+                refresh_all_main_menus()
+            previous_count = count
+            enqueue_due_auto_searches()
         except Exception as e:
 
-            print(f"[AUTO_LOOP] Ошибка: {e}")
+            log(f"Ошибка: {e}")
 
         time.sleep(60)
 
@@ -771,30 +716,12 @@ if __name__ == "__main__":
     # 🧹 ОЧИСТКА ПРОТУХШИХ ВАКАНСИЙ ПРИ СТАРТЕ
     # ------------------------------------------------------
     try:
-        print("🧹 Очистка протухших вакансий в БД...")
+        log("🧹 Очистка протухших вакансий в БД...")
         move_fresh_to_archive()
         cleanup_archive()
-        print("✔ Очистка завершена.")
+        log("✔ Очистка завершена.")
     except Exception as e:
-        print(f"⚠️ Ошибка при очистке вакансий: {e}")
-
-    # ------------------------------------------------------
-    # 🔍 СТАРТОВЫЙ ПАРСИНГ ДЛЯ ЮЗЕРОВ С AUTO_SEARCH
-    # ------------------------------------------------------
-    try:
-        print("🔍 Проверяю пользователей с авто-поиском LinkedIn...")
-        tg_ids = get_users_with_auto_search("linkedin")
-
-        for tg_id in tg_ids:
-            site = get_site(tg_id, "linkedin")
-            if not site or not site.get("is_linked"):
-                continue
-
-            print(f"➡ Стартовый парсинг для пользователя {tg_id}")
-            enqueue_parse_task(tg_id, tg_id, from_auto=True)
-
-    except Exception as e:
-        print(f"⚠️ Ошибка стартового парсинга: {e}")
+        log(f"⚠️ Ошибка при очистке вакансий: {e}")
 
     # ------------------------------------------------------
     # ▶️ ЗАПУСК WORKER ПО ОЧЕРЕДИ
@@ -818,5 +745,5 @@ if __name__ == "__main__":
     try:
         bot.infinity_polling(timeout=60, long_polling_timeout=60)
     except Exception as e:
-        print(f"❌ Критическая ошибка в polling(): {e}")
-        traceback.print_exc()
+        log(f"❌ Критическая ошибка в polling(): {e}")
+        log(traceback.format_exc().rstrip(), file=sys.stderr)

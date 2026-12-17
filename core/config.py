@@ -1,6 +1,8 @@
 import os
 from cryptography.fernet import Fernet
 
+from core.console import log
+
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KEY_FILE = os.path.join(PROJECT_ROOT, "secret.key")
 
@@ -11,7 +13,7 @@ def load_or_create_key():
         key = Fernet.generate_key()
         with open(KEY_FILE, "wb") as f:
             f.write(key)
-        print("[INFO] Создан новый secret.key")
+        log("Создан новый secret.key")
         return key
 
     with open(KEY_FILE, "rb") as f:

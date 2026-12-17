@@ -1,0 +1,92 @@
+<!doctype html>
+<meta charset="utf-8">
+<main>
+  <aside><div class="msg-s-event-listitem__body">Другая переписка</div></aside>
+  <section class="msg-thread">
+    <h2>Новое сообщение</h2>
+    <div class="msg-connections-typeahead">
+      <div id="pills" class="msg-connections-typeahead__added-recipients">
+        <button class="artdeco-button msg-connections-typeahead__add-icon">
+          Показать рекомендованных получателей для вашего сообщения
+        </button>
+      </div>
+      <input class="msg-connections-typeahead__search-field">
+      <ul id="results" hidden>
+        <li class="msg-connections-typeahead__search-result"><dl><dt>Mariam Example • 2-й</dt></dl></li>
+        <li class="msg-connections-typeahead__search-result" id="target">
+          <dl><dt>Mariam&nbsp;Example<br>· 1‑й</dt><dd>HR Manager</dd></dl>
+        </li>
+      </ul>
+    </div>
+    <section id="chat" hidden>
+      <a href="https://www.linkedin.com/in/mariam-example/?tracking=test">Mariam Example · 1-й</a>
+      <p>HR Manager</p>
+      <div id="history"></div>
+      <div class="msg-form__contenteditable" contenteditable="true" style="min-height:40px"></div>
+    </section>
+  </section>
+</main>
+<script>
+const mode = location.search.slice(1);
+const input = document.querySelector('input');
+const results = document.querySelector('#results');
+const chat = document.querySelector('#chat');
+const messages = document.querySelector('#history');
+input.oninput = () => { results.hidden = input.value !== 'Mariam Example'; };
+document.querySelector('#target').onclick = () => {
+    results.hidden = true;
+    chat.hidden = false;
+    if (mode !== 'card') {
+        const pill = mode === 'delayed'
+            ? '<span class="artdeco-pill artdeco-pill--selected"><span class="artdeco-pill__text">Mariam Example</span></span>'
+            : '<button class="artdeco-pill">Mariam Example ×</button>';
+        document.querySelector('#pills').insertAdjacentHTML('afterbegin', pill);
+    }
+    if (mode === 'wrong') chat.querySelector('a').href = 'https://www.linkedin.com/in/another-person';
+    if (mode === 'delayed') {
+        messages.setAttribute('aria-busy', 'true');
+        setTimeout(() => {
+            messages.innerHTML = '<div class="msg-s-event-listitem__body">История</div>';
+            messages.setAttribute('aria-busy', 'false');
+        }, 1800);
+    }
+};
+if (mode === 'campaign') {
+    function record(event) {
+        const events = JSON.parse(sessionStorage.getItem('campaign') || '[]');
+        events.push(event);
+        sessionStorage.setItem('campaign', JSON.stringify(events));
+    }
+    record('open');
+    const target = document.querySelector('#target');
+    const editor = chat.querySelector('[contenteditable]');
+    const send = document.createElement('button');
+    send.className = 'msg-form__send-button';
+    send.textContent = 'Send locally';
+    chat.append(send);
+    input.oninput = () => {
+        target.querySelector('dt').textContent = input.value + ' · 1-й';
+        results.hidden = !input.value;
+    };
+    target.onclick = () => {
+        const name = input.value;
+        record('select ' + name);
+        results.hidden = true;
+        chat.hidden = false;
+        const link = chat.querySelector('a');
+        link.href = 'https://www.linkedin.com/in/' + name.toLowerCase().replace(' ', '-');
+        link.textContent = name + ' · 1-й';
+        if (name === 'Existing Example') {
+            messages.innerHTML = '<div class="msg-s-event-listitem__body">Old conversation</div>';
+        }
+    };
+    send.onclick = () => {
+        record('send ' + editor.innerText);
+        const bubble = document.createElement('div');
+        bubble.className = 'msg-s-event-listitem__body';
+        bubble.textContent = editor.innerText;
+        messages.append(bubble);
+        editor.textContent = '';
+    };
+}
+</script>

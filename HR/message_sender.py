@@ -1,9 +1,14 @@
 """Отправка одного сообщения контакту первого круга через раздел «Сообщения»."""
 
+import re
 import time
-from urllib.parse import urlsplit
+import unicodedata
+from contextlib import contextmanager
+from urllib.parse import unquote, urlsplit
 
 from selenium.common.exceptions import (
+    ElementNotInteractableException,
+    ElementClickInterceptedException,
     StaleElementReferenceException,
     TimeoutException,
     WebDriverException,
@@ -13,6 +18,7 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
+from core.console import log
 from core.driver_utils import random_sleep
 from vacancies.locators import candidate_list
 from HR.outreach_models import Contact
@@ -20,10 +26,28 @@ from core.page_guard import ensure_not_blocked
 from HR.outreach_config import MESSAGE_HISTORY_SELECTORS
 
 ELEMENT_WAIT_SECONDS = 10
+HISTORY_SETTLE_SECONDS = 1.5
 COMPOSE_URL = "https://www.linkedin.com/messaging/compose/"
-RECIPIENT_INPUT = "main .msg-thread input.msg-connections-typeahead__search-field"
-RECIPIENT_OPTIONS = "main .msg-thread .msg-connections-typeahead__search-result dt"
-RECIPIENT_PILLS = ".msg-connections-typeahead__added-recipients .artdeco-pill__text"
+RECIPIENT_INPUT = (
+    "main input.msg-connections-typeahead__search-field, "
+    "main .msg-connections-typeahead input[role='combobox']"
+)
+RECIPIENT_OPTIONS = (
+    "main .msg-connections-typeahead__search-result dt, "
+    "main .msg-connections-typeahead__search-result:not(:has(dt)), "
+    "main .msg-connections-typeahead [role='option']:not(:has(dt, .msg-connections-typeahead__search-result))"
+)
+# В том же блоке есть кнопка «+» для рекомендаций. Учитываем только плашки.
+RECIPIENT_PILLS = (
+    ":is(.msg-connections-typeahead, .msg-connections-typeahead__added-recipients) "
+    ":is(.artdeco-pill__text, .artdeco-pill:not(:has(.artdeco-pill__text)), "
+    ".msg-connections-typeahead__added-recipient:not(:has(.artdeco-pill, .artdeco-pill__text)))"
+)
+PROFILE_LINKS = (
+    "a[href*='/in/']:not(.msg-connections-typeahead__search-result *, [role='option'] *, "
+    ".msg-s-message-list__event *, .msg-s-event-listitem *, .msg-s-message-group *)"
+)
+HISTORY_LOADING = "[aria-busy='true'], [role='progressbar'], .artdeco-loader"
 FIRST_DEGREE_LABELS = {"1st", "1-й", "1-ый", "1-ლი", "1-ელ"}
 SEND_ICON_SELECTOR = "svg#paper-plane-diagonal-outline-small"
 
@@ -64,12 +88,32 @@ class MessageSendError(RuntimeError):
     """Сообщение не удалось отправить (кнопка/поле не найдены или текст не ушёл)."""
 
 
+class ConversationCheckError(MessageSendError):
+    """Не удалось подтвердить получателя или проверить историю до ввода текста."""
+
+
+@contextmanager
+def _explicit_waits(driver):
+    # Иначе каждый отсутствующий селектор истории блокирует опрос ещё на 2 секунды.
+    previous = driver.timeouts.implicit_wait
+    driver.implicitly_wait(0)
+    try:
+        yield
+    finally:
+        driver.implicitly_wait(previous)
+
+
 def send_message(driver, locators: dict, contact: Contact, text: str) -> bool:
     """Отправляет текст; возвращает False, если в открывшемся чате уже есть история."""
-    dialog, message_box = _open_message_composer(driver, locators, contact)
-    if _has_existing_conversation(driver, dialog):
-        return False
+    with _explicit_waits(driver):
+        try:
+            dialog, message_box = _open_message_composer(driver, locators, contact)
+            if _has_existing_conversation(driver, dialog, contact):
+                return False
+        except MessageSendError as error:
+            raise ConversationCheckError(str(error)) from error
 
+    log(f"Ввожу сообщение в проверенном диалоге — {contact.full_name}.")
     message_box.click()
     _type_text(message_box, text)
     random_sleep(0.8, 1.8)
@@ -79,6 +123,8 @@ def send_message(driver, locators: dict, contact: Contact, text: str) -> bool:
             f"Текст не появился в поле ввода сообщения: {contact.profile_url}"
         )
 
+    log(f"Повторно проверяю получателя перед отправкой — {contact.full_name}.")
+    _confirm_recipient(dialog, contact)
     _click_send_button(driver, locators, message_box, root=dialog)
 
     if not _wait_for_sent_message(
@@ -98,14 +144,12 @@ def send_message(driver, locators: dict, contact: Contact, text: str) -> bool:
 
 def has_existing_conversation(driver, locators: dict, contact: Contact) -> bool:
     """Открывает чат контакта и проверяет, есть ли в нём сообщения до нового ввода."""
-    dialog, _message_box = _open_message_composer(driver, locators, contact)
-    return _has_existing_conversation(driver, dialog)
+    with _explicit_waits(driver):
+        dialog, _message_box = _open_message_composer(driver, locators, contact)
+        return _has_existing_conversation(driver, dialog, contact)
 
 
 def _open_message_composer(driver, locators: dict, contact: Contact):
-    driver.get(COMPOSE_URL)
-    ensure_not_blocked(driver)
-
     name = _normalize_name(contact.full_name)
     if not name:
         raise MessageSendError(f"Имя адресата не сохранено: {contact.profile_url}")
@@ -113,39 +157,84 @@ def _open_message_composer(driver, locators: dict, contact: Contact):
     wait = WebDriverWait(
         driver, ELEMENT_WAIT_SECONDS, ignored_exceptions=(StaleElementReferenceException,)
     )
+    stage = "открытие формы нового сообщения"
+    log(f"1/6 Открываю форму нового сообщения для {contact.full_name}.")
     try:
+        driver.get(COMPOSE_URL)
+        _check_messaging_url(driver, contact)
+        stage = "поиск поля получателя"
+        log("2/6 Ищу поле получателя.")
         field = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, RECIPIENT_INPUT)))
+        stage = "ввод имени"
+        field.clear()
         field.send_keys(contact.full_name.strip())
-        wait.until(lambda browser: _select_recipient(browser, name))
-        dialog = wait.until(lambda browser: _dialog_for_recipient(browser, locators, name))
+        stage = "поиск точного совпадения среди контактов первого круга"
+        log(f"3/6 Введено имя «{contact.full_name}». Жду результаты первого круга.")
+        wait.until(lambda browser: _select_recipient(browser, name, contact.profile_url))
+        stage = "подтверждение адресата после выбора"
+        log("4/6 Результат выбран. Проверяю адресата в открытом диалоге.")
+        dialog = wait.until(lambda browser: _dialog_for_recipient(browser, locators, contact))
+        _check_messaging_url(driver, contact)
+        stage = "поиск редактора сообщения"
+        log(f"5/6 Адресат подтверждён — {contact.full_name}. Ищу редактор сообщения.")
+        editor = _wait_for(driver, locators, "message_box", root=dialog)
+        log("Редактор найден в диалоге выбранного контакта.")
+        return dialog, editor
     except TimeoutException as error:
         ensure_not_blocked(driver)
-        raise MessageSendError(
-            f"Не удалось выбрать контакт первого круга в разделе «Сообщения»: {contact.full_name}"
-        ) from error
+        reason = f"Таймаут на этапе «{stage}» для {contact.full_name}."
+        log(reason)
+        raise MessageSendError(reason) from error
+    except (ElementNotInteractableException, ElementClickInterceptedException,
+            StaleElementReferenceException) as error:
+        ensure_not_blocked(driver)
+        reason = f"Ошибка на этапе «{stage}» для {contact.full_name}: {type(error).__name__}."
+        log(reason)
+        raise MessageSendError(reason) from error
+    except MessageSendError as error:
+        log(f"Этап «{stage}» не пройден: {error}")
+        raise
 
+
+def _check_messaging_url(driver, contact):
     ensure_not_blocked(driver)
     url = urlsplit(driver.current_url)
+    origin = urlsplit(COMPOSE_URL)
     if (
-        url.scheme != "https"
-        or url.hostname != "www.linkedin.com"
+        (url.scheme, url.netloc) != (origin.scheme, origin.netloc)
         or not url.path.startswith("/messaging/")
     ):
         raise MessageSendError(f"LinkedIn открыл страницу вне раздела «Сообщения»: {contact.profile_url}")
-    return dialog, _wait_for(driver, locators, "message_box", root=dialog)
 
 
 def _normalize_name(name: str) -> str:
-    return " ".join(name.split()).casefold()
+    text = unicodedata.normalize("NFKC", name)
+    text = re.sub(r"[\u200b\u200e\u200f\ufeff]", "", text)
+    return " ".join(text.split()).casefold()
 
 
-def _select_recipient(driver, name: str) -> bool:
+def _same_profile(href, expected):
+    url = urlsplit(href or "")
+    if url.hostname not in ("www.linkedin.com", "linkedin.com") or not url.path.startswith("/in/"):
+        return False
+    return unquote(url.path).rstrip("/").casefold() == unquote(urlsplit(expected).path).rstrip("/").casefold()
+
+
+def _first_degree_name(text):
+    # Имя и степень могут быть в разных строках. После степени бывает должность.
+    text = re.sub("[‐‑–−]", "-", _normalize_name(text))
+    match = re.match(r"^(.+?)(?:\s*[•·]\s*|\s+)(1(?:st|-\w+))(?=\s|$)", text)
+    if match and match[2] in FIRST_DEGREE_LABELS:
+        return match[1].strip()
+    return None
+
+
+def _select_recipient(driver, name: str, profile_url="") -> bool:
     matches = []
     for label in driver.find_elements(By.CSS_SELECTOR, RECIPIENT_OPTIONS):
         if not label.is_displayed():
             continue
-        displayed_name, _, degree = label.text.replace("·", "•").rpartition("•")
-        if _normalize_name(displayed_name) == name and _normalize_name(degree) in FIRST_DEGREE_LABELS:
+        if _first_degree_name(label.text) == name:
             matches.append(label)
 
     if len(matches) > 1:
@@ -153,43 +242,132 @@ def _select_recipient(driver, name: str) -> bool:
     if not matches:
         return False
 
-    matches[0].find_element(By.XPATH, "./ancestor::li[1]").click()
+    row = matches[0].find_element(By.XPATH, "./ancestor-or-self::*[self::li or @role='option'][1]")
+    if profile_url:
+        for link in row.find_elements(By.CSS_SELECTOR, "a[href*='/in/']"):
+            if not _same_profile(link.get_attribute("href"), profile_url):
+                raise MessageSendError("Ссылка в результатах поиска ведёт на другой профиль.")
+    log(f"Найден один контакт первого круга «{name}». Нажимаю на результат.")
+    row.click()
     return True
 
 
-def _dialog_for_recipient(driver, locators: dict, name: str):
-    for selector in candidate_list(locators, "message_dialog"):
-        for dialog in driver.find_elements(By.CSS_SELECTOR, selector):
-            if not dialog.is_displayed():
-                continue
-            recipients = [
-                _normalize_name(pill.text)
-                for pill in dialog.find_elements(By.CSS_SELECTOR, RECIPIENT_PILLS)
-                if pill.is_displayed()
-            ]
-            if recipients == [name]:
-                return dialog
+def _recipient_evidence(dialog, contact):
+    """Учитываем только выбранных получателей и карточку внутри текущего диалога."""
+    name = _normalize_name(contact.full_name)
+    recipients = []
+    matching_card = False
+    for element in dialog.find_elements(By.CSS_SELECTOR, f"{RECIPIENT_PILLS}, {PROFILE_LINKS}"):
+        if not element.is_displayed():
+            continue
+        if element.tag_name == "a":
+            href = element.get_attribute("href")
+            if not _same_profile(href, contact.profile_url):
+                raise MessageSendError(f"В диалоге открыт другой профиль, ожидался {contact.full_name}.")
+            text = element.text
+            if _normalize_name(text) == name or _first_degree_name(text) == name:
+                matching_card = True
+        else:
+            text = element.text or element.get_attribute("aria-label") or ""
+            text = re.sub(r"^(?:удалить|remove)\s+", "", _normalize_name(text))
+            recipients.append(text.rstrip(" ×✕"))
+
+    if len(recipients) > 1:
+        raise MessageSendError("В диалоге выбрано несколько получателей.")
+    if recipients and recipients != [name]:
+        raise MessageSendError(f"На плашке «{recipients[0]}», ожидался получатель «{contact.full_name}».")
+    if recipients:
+        return "плашка получателя"
+    if matching_card:
+        return "имя и ссылка в карточке профиля"
     return None
 
 
-def _has_existing_conversation(driver, dialog=None) -> bool:
-    # Даём истории отрисоваться после появления composer.
-    random_sleep(0.5, 1.0)
+def _dialog_for_recipient(driver, locators: dict, contact: Contact):
+    selectors = candidate_list(locators, "message_dialog")
+    selectors.append("main .msg-convo-wrapper:not(:has(.msg-thread))")
+    for selector in selectors:
+        for dialog in driver.find_elements(By.CSS_SELECTOR, selector):
+            if dialog.is_displayed():
+                evidence = _recipient_evidence(dialog, contact)
+                if evidence:
+                    log(f"Подтверждение адресата — {evidence}.")
+                    return dialog
+    return None
+
+
+def _confirm_recipient(dialog, contact):
+    try:
+        if not dialog.is_displayed() or not _recipient_evidence(dialog, contact):
+            raise MessageSendError(f"Не удаётся повторно подтвердить адресата {contact.full_name}.")
+    except WebDriverException as error:
+        raise MessageSendError("Диалог изменился при повторной проверке получателя.") from error
+
+
+def _history_present(root) -> bool:
     for selector in MESSAGE_HISTORY_SELECTORS:
-        try:
-            search_root = dialog if dialog is not None else driver
-            elements = search_root.find_elements(By.CSS_SELECTOR, selector)
-            for element in elements:
-                try:
-                    has_content = bool((element.text or "").strip()) or bool(
-                        element.find_elements(By.CSS_SELECTOR, "img, video, audio, a[href]")
-                    )
-                    if element.is_displayed() and has_content:
-                        return True
-                except WebDriverException:
-                    continue
-        except WebDriverException:
-            continue
+        for element in root.find_elements(By.CSS_SELECTOR, selector):
+            if element.is_displayed() and (
+                (element.text or "").strip()
+                or element.find_elements(By.CSS_SELECTOR, "img, video, audio, a[href]")
+            ):
+                return True
+    return False
+
+
+def _history_loading(dialog) -> bool:
+    # До первого сообщения контейнер с aria-busy может иметь нулевую высоту.
+    if dialog.get_dom_attribute("aria-busy") == "true":
+        return True
+    return any(
+        el.get_dom_attribute("aria-busy") == "true" or el.is_displayed()
+        for el in dialog.find_elements(By.CSS_SELECTOR, HISTORY_LOADING)
+    )
+
+
+def _has_existing_conversation(driver, dialog=None, contact=None) -> bool:
+    root = dialog if dialog is not None else driver
+    if contact is None:
+        return _history_present(root)
+
+    log(f"6/6 Проверяю историю переписки с {contact.full_name}.")
+    empty_since = None
+    loading = False
+
+    def read_history(browser):
+        nonlocal empty_since, loading
+        ensure_not_blocked(browser)
+        if _history_loading(root):
+            if not loading:
+                log("История ещё загружается. Жду завершения загрузки.")
+            loading = True
+            empty_since = None
+            return False
+        loading = False
+        if _history_present(root):
+            return "history"
+        if empty_since is None:
+            empty_since = time.monotonic()
+            log("Сообщений пока нет. Повторно проверяю после отрисовки диалога.")
+        if time.monotonic() - empty_since >= HISTORY_SETTLE_SECONDS:
+            return "empty"
+        return False
+
+    try:
+        result = WebDriverWait(driver, ELEMENT_WAIT_SECONDS, poll_frequency=0.25).until(read_history)
+        _confirm_recipient(dialog, contact)
+    except MessageSendError as error:
+        log(f"Проверка истории прервана: {error}")
+        raise
+    except WebDriverException as error:
+        ensure_not_blocked(driver)
+        reason = f"Не удалось прочитать историю {contact.full_name}: {type(error).__name__}."
+        log(reason)
+        raise MessageSendError(reason) from error
+    if result == "history":
+        log(f"Переписка с {contact.full_name} уже есть. Пропускаю контакт.")
+        return True
+    log(f"Диалог с {contact.full_name} проверен. Предыдущих сообщений нет.")
     return False
 
 
