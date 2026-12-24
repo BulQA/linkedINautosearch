@@ -4,6 +4,7 @@ import sys
 import time
 import threading
 import traceback
+from contextlib import nullcontext
 from queue import Queue
 
 from dotenv import load_dotenv
@@ -11,6 +12,10 @@ from dotenv import load_dotenv
 from telebot import TeleBot, types
 
 from core.console import log
+from core.browser_session import browser_sessions
+from core.browser_tab import SearchStopped
+from core.loading import Loading, register_search_stop_callback, search_status
+from core.page_guard import SessionBlockedError
 from core.notifications import register_info_callback, send_info
 from core.bot_shared import (
     AUTO_SEARCH_INTERVAL,
@@ -53,8 +58,9 @@ from core.db import (
     get_fresh_vacancies_count
 )
 
-from core.linkedin_auth import auth_site, linkedin_auth_animation
 from HR.hr_filter import HrContactFilter, load_filter_config
+from HR.invitations.callbacks import CB_START as HR_INVITE_CALLBACK, InvitationFlow
+from HR.invitations.service import InvitationService
 from HR.outreach_callbacks import CB_START as HR_OUTREACH_CALLBACK, register_outreach_callbacks
 from HR.outreach_service import OutreachService
 from core.linkedin_parser import run_linkedin_job_search
@@ -80,16 +86,8 @@ EMAIL_REGEX = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 # ======================== ОЧЕРЕДЬ ПАРСИНГА ========================
 
 parse_queue = Queue()
-parsing_lock = threading.Lock()
 
-# tg_id, для которых задача уже стоит в очереди либо выполняется прямо
-# сейчас. Нужно, чтобы enqueue_parse_task() не плодил дубликаты: один
-# полный прогон по всем запросам может идти дольше интервала, а auto_search_loop
-# и ручной "🔍 Найти вакансии" могут захотеть поставить в очередь ЕЩЁ
-# одну задачу для того же пользователя, пока предыдущая ещё не закончилась
-# (parsing_lock лишь гарантирует, что физически не запустятся два браузера
-# ОДНОВРЕМЕННО, но НЕ мешает очереди бесконтрольно расти — задачи просто
-# выполнятся одна за другой, без пауз между ними, вместо раза в 90 минут).
+# Ручной и фоновый запросы вакансий одного пользователя не должны дублироваться.
 tasks_in_progress_lock = threading.Lock()
 tasks_in_progress = set()
 
@@ -208,6 +206,12 @@ def build_sites_keyboard(tg_id):
             types.InlineKeyboardButton(
                 "📨 Найти HR-контакты",
                 callback_data=HR_OUTREACH_CALLBACK
+            )
+        )
+        kb.add(
+            types.InlineKeyboardButton(
+                "Расширить сеть контактов",
+                callback_data=HR_INVITE_CALLBACK
             )
         )
 
@@ -388,29 +392,16 @@ def finalize_auth(message, site, login, pass_msg_id):
         add_site(tg_id, site, login, password)
 
         if site == "linkedin":
-            flag = [True]
-
-            anim = threading.Thread(
-                target=linkedin_auth_animation,
-                args=(bot, chat_id, flag),
-                daemon=True
-            )
-            anim.start()
-
             try:
-                ok, cookies = auth_site(login, password)
-            except Exception as e:
-                flag[0] = False
-                log(traceback.format_exc().rstrip(), file=sys.stderr)
+                with Loading(bot, chat_id, "🔐 Вхожу в LinkedIn"):
+                    ok, cookies = browser_sessions.auth_site(login, password)
+            except Exception as error:
+                log(f"Ошибка авторизации LinkedIn: {type(error).__name__}", file=sys.stderr)
                 bot.send_message(
                     chat_id,
-                    f"⚠️ Внутренняя ошибка авторизации:\n<code>{e}</code>",
-                    parse_mode="HTML"
+                    "⚠️ Не удалось выполнить вход в LinkedIn. Попробуйте позже.",
                 )
                 return
-
-            flag[0] = False
-
         else:
             ok = True
             cookies = []
@@ -453,10 +444,12 @@ def finalize_auth(message, site, login, pass_msg_id):
 # ======================== РЕГИСТРАЦИЯ CALLBACKS ========================
 
 register_info_callback(bot)
+register_search_stop_callback(bot)
 
 register_delete_callbacks(
     bot,
     build_sites_keyboard,
+    disconnect_linkedin=browser_sessions.disconnect,
 )
 
 register_auto_search_callbacks(
@@ -487,30 +480,38 @@ register_archive_jobs_callback(bot, job_viewer.open)
 
 register_latest_jobs_callback(bot, job_viewer.open)
 
-# Рассылка HR использует тот же parsing_lock, что и парсер вакансий:
-# одновременно может работать только один браузер.
-register_outreach_callbacks(
-    bot,
-    OutreachService(HrContactFilter(load_filter_config())),
-    parsing_lock,
-)
+# Каждый сервис запрашивает свою вкладку только при обращении к LinkedIn.
+hr_filter = HrContactFilter(load_filter_config())
+register_outreach_callbacks(bot, OutreachService(hr_filter, sessions=browser_sessions))
+InvitationFlow(bot, InvitationService(hr_filter, sessions=browser_sessions)).register()
 
 
 # ======================== АСИНХРОННЫЙ ПОИСК ВАКАНСИЙ ========================
 
+def _locators_ready(tg_id, tab):
+    log(f"Проверяю локаторы для {tg_id}...")
+    try:
+        return check_and_fix_locators(tab)
+    except (SessionBlockedError, SearchStopped):
+        raise
+    except Exception:
+        log(traceback.format_exc().rstrip(), file=sys.stderr)
+        return False
+
+
 def run_search_async(chat_id, tg_id, from_auto=False):
-    """
-    Поиск вакансий в отдельном потоке.
-
-    from_auto = True  -> запуск авто-поиска
-    from_auto = False -> ручной запуск
-    """
-
-    if not from_auto:
-        send_info(bot, chat_id, "🔍 Запускаю поиск вакансий...")
+    """Ручной и автоматический поиск выполняет рабочий поток очереди."""
 
     # Сохраняем каждую пачку сразу. В live-сессии видны добавления в общую БД.
     inserted = 0
+    query = ""
+
+    def show_progress(current=None, total=None):
+        nonlocal query
+        if current is not None:
+            query = f"Поисковый запрос: {current} из {total}\n"
+        if indicator:
+            indicator.update(f"{query}Добавлено в общую базу: {inserted}")
 
     def on_jobs_batch(jobs):
         nonlocal inserted
@@ -518,23 +519,46 @@ def run_search_async(chat_id, tg_id, from_auto=False):
 
         if saved:
             inserted += len(saved)
+            show_progress()
             live_session_manager.append(tg_id, saved)
             refresh_all_main_menus()
 
+    progress = nullcontext((None, None)) if from_auto else search_status(
+        bot, chat_id, tg_id, "💼 Ищу вакансии", details="Открываю LinkedIn…",
+    )
     try:
-        res = run_linkedin_job_search(
-            tg_id,
-            live_session_manager=live_session_manager,
-            on_jobs=on_jobs_batch,
-        )
+        with progress as (indicator, stop):
+            with browser_sessions.tab(tg_id, stop_event=stop) as tab:
+                if indicator:
+                    indicator.update("Проверяю страницу поиска LinkedIn…")
+                ready = _locators_ready(tg_id, tab)
+                if ready and not (stop and stop.is_set()):
+                    if indicator:
+                        indicator.update("Загружаю вакансии…")
+                    res = run_linkedin_job_search(
+                        tg_id, live_session_manager=live_session_manager, tab=tab,
+                        on_jobs=on_jobs_batch, on_progress=show_progress if indicator else None,
+                        stop_event=stop,
+                    )
+    except SearchStopped:
+        send_info(bot, chat_id, f"Поиск остановлен. Добавлено в общую базу: {inserted}.")
+        return
+    except SessionBlockedError:
+        bot.send_message(chat_id, "⚠️ LinkedIn запросил проверку входа. Проверьте подключение.")
+        return
+    except Exception as error:
+        log(f"Ошибка работы парсера: {type(error).__name__}")
+        bot.send_message(chat_id, "⚠️ Ошибка работы парсера. Проверьте подключение LinkedIn.")
+        return
 
-    except Exception as e:
+    if stop and stop.is_set():
+        send_info(bot, chat_id, f"Поиск остановлен. Добавлено в общую базу: {inserted}.")
+        return
 
-        bot.send_message(
-            chat_id,
-            f"⚠️ Ошибка работы парсера:\n<code>{e}</code>",
-            parse_mode="HTML",
-        )
+    if not ready:
+        log("Не удалось автоматически восстановить локаторы.")
+        if not from_auto:
+            bot.send_message(chat_id, "⚠️ LinkedIn изменил структуру страницы. Попробуйте позже.")
         return
 
     if not isinstance(res, dict) or "error" in res:
@@ -542,21 +566,6 @@ def run_search_async(chat_id, tg_id, from_auto=False):
         return
 
     raw_jobs = res.get("items", [])
-
-    updated_cookies = res.get("cookies")
-
-    if updated_cookies and any(
-            c.get("name") == "li_at" for c in updated_cookies
-    ):
-        update_cookies(
-            tg_id,
-            "linkedin",
-            updated_cookies,
-        )
-
-        log(
-            f"✔ Куки LinkedIn для {tg_id} обновлены."
-        )
 
     # В выдачу могли попасть вакансии, уже сохранённые при поиске другого пользователя.
     matched = matching_fresh_vacancies(raw_jobs)
@@ -614,51 +623,7 @@ def parse_worker():
                 log(f"Skip {tg_id}: LinkedIn не привязан.")
                 continue
 
-            cookies = site.get("cookies", [])
-
-            log(f"Проверяю локаторы для {tg_id}...")
-
-            try:
-                locators_ok = check_and_fix_locators(cookies)
-
-            except Exception as e:
-
-                log(traceback.format_exc().rstrip(), file=sys.stderr)
-
-                log(f"Ошибка проверки локаторов: {e}")
-
-                locators_ok = False
-
-            if not locators_ok:
-
-                log(
-                    "Не удалось автоматически восстановить локаторы."
-                )
-
-                if not from_auto:
-
-                    try:
-                        bot.send_message(
-                            chat_id,
-                            "⚠️ LinkedIn изменил структуру страницы. Попробуйте позже.",
-                        )
-
-                    except Exception:
-                        pass
-
-                continue
-
-            with parsing_lock:
-
-                log(
-                    f"Старт парсинга пользователя {tg_id}"
-                )
-
-                run_search_async(
-                    chat_id,
-                    tg_id,
-                    from_auto,
-                )
+            run_search_async(chat_id, tg_id, from_auto)
 
         except Exception as e:
 
@@ -747,3 +712,5 @@ if __name__ == "__main__":
     except Exception as e:
         log(f"❌ Критическая ошибка в polling(): {e}")
         log(traceback.format_exc().rstrip(), file=sys.stderr)
+    finally:
+        browser_sessions.close()

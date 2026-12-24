@@ -65,26 +65,34 @@ def contact_from_card(url: str, lines: list):
     )
 
 
-def collect_connections(driver) -> list:
+def collect_connections(driver, stop_event=None) -> list:
     driver.get(CONNECTIONS_URL)
-    random_sleep(3.0, 5.0)
+    random_sleep(3.0, 5.0, stop_event)
     ensure_not_blocked(driver)
 
-    _scroll_until_list_is_exhausted(driver)
+    _scroll_until_list_is_exhausted(driver, stop_event)
+    if stop_event and stop_event.is_set():
+        return []
+    ensure_not_blocked(driver)
 
     raw_cards = driver.execute_script(EXTRACT_CARDS_JS, PROFILE_LINKS_SELECTOR)
     contacts = (contact_from_card(card["url"], card["lines"]) for card in raw_cards)
     return [contact for contact in contacts if contact]
 
 
-def _scroll_until_list_is_exhausted(driver) -> None:
+def _scroll_until_list_is_exhausted(driver, stop_event=None) -> None:
     previous_count = 0
     stagnant_rounds = 0
 
     for _ in range(MAX_SCROLL_ROUNDS):
+        if stop_event and stop_event.is_set():
+            return
+        ensure_not_blocked(driver)
         driver.execute_script(SCROLL_TO_LAST_LINK_JS, PROFILE_LINKS_SELECTOR)
-        random_sleep(1.5, 3.0)
-        _click_show_more_if_present(driver)
+        random_sleep(1.5, 3.0, stop_event)
+        if stop_event and stop_event.is_set():
+            return
+        _click_show_more_if_present(driver, stop_event)
 
         count = driver.execute_script(COUNT_LINKS_JS, PROFILE_LINKS_SELECTOR)
         stagnant_rounds = stagnant_rounds + 1 if count == previous_count else 0
@@ -95,9 +103,9 @@ def _scroll_until_list_is_exhausted(driver) -> None:
         previous_count = count
 
 
-def _click_show_more_if_present(driver) -> None:
+def _click_show_more_if_present(driver, stop_event) -> None:
     for button in driver.find_elements(By.XPATH, SHOW_MORE_XPATH):
         if button.is_displayed():
             driver.execute_script("arguments[0].click();", button)
-            random_sleep(1.0, 2.0)
+            random_sleep(1.0, 2.0, stop_event)
             return

@@ -385,24 +385,12 @@ def update_cookies(
         if not user:
             return
 
-        # cookies Selenium -> чистим перед сохранением
-
-        cleaned = []
-
-        for cookie in cookies or []:
-            cookie = dict(cookie)
-
-            cookie.pop("sameSite", None)
-            cookie.pop("secure", None)
-            cookie.pop("httpOnly", None)
-
-            cleaned.append(cookie)
-
         for site in user["sites"]:
 
             if site["site"] == site_name:
+                # Сохраняем срок действия и атрибуты безопасности для следующего контекста.
                 site["cookies"] = encrypt(
-                    json.dumps(cleaned)
+                    json.dumps(cookies or [])
                 )
 
                 users_table.update(

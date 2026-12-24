@@ -104,3 +104,30 @@ def test_cached_candidates_return_only_latest_pending_state(monkeypatch, tmp_pat
         "Nino Beridze", "https://linkedin.com/in/nino", "HR Manager", "Tbilisi"
     )]
     database.close()
+
+
+def test_retry_queue_survives_restart_and_respects_completed_profiles(monkeypatch, tmp_path):
+    path = tmp_path / "outreach.json"
+    check, send, pending, sent, dialog = [
+        Contact(name, f"https://linkedin.com/in/{name}")
+        for name in ("check", "send", "pending", "sent", "dialog")
+    ]
+    with TinyDB(path) as database:
+        monkeypatch.setattr(outreach_db, "outreach_table", database.table("outreach_log"))
+        outreach_db.record_outreach(42, check, outreach_db.STATUS_FAILED)
+        outreach_db.record_outreach(42, send, outreach_db.STATUS_SEND_FAILED)
+        outreach_db.record_outreach(42, sent, outreach_db.STATUS_SENT, verified=True)
+        outreach_db.record_outreach(42, dialog, outreach_db.STATUS_EXISTING_CONVERSATION)
+        for contact in (check, sent, dialog):
+            alias = Contact(contact.full_name, contact.profile_url + "/?tracking=2")
+            outreach_db.record_outreach(42, alias, outreach_db.STATUS_FAILED)
+        outreach_db.save_candidates(42, [pending])
+        outreach_db.record_outreach(99, sent, outreach_db.STATUS_SEND_FAILED)
+
+    with TinyDB(path) as database:
+        monkeypatch.setattr(outreach_db, "outreach_table", database.table("outreach_log"))
+        assert outreach_db.get_cached_candidates(42) == [pending, send, check]
+        assert outreach_db.get_cached_candidates(99) == [sent]
+        counts = outreach_db.get_profile_counts(42)
+        assert counts[outreach_db.STATUS_CANDIDATE] == 3
+        assert counts[outreach_db.STATUS_FAILED] == counts[outreach_db.STATUS_SEND_FAILED] == 1

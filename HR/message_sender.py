@@ -18,6 +18,7 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
+from core.browser_tab import PlaywrightTab
 from core.console import log
 from core.driver_utils import random_sleep
 from vacancies.locators import candidate_list
@@ -94,6 +95,9 @@ class ConversationCheckError(MessageSendError):
 
 @contextmanager
 def _explicit_waits(driver):
+    if isinstance(driver, PlaywrightTab):
+        yield
+        return
     # Иначе каждый отсутствующий селектор истории блокирует опрос ещё на 2 секунды.
     previous = driver.timeouts.implicit_wait
     driver.implicitly_wait(0)
@@ -467,8 +471,10 @@ def _wait_for(driver, locators: dict, key: str, root=None):
 
 
 def _find_message_box_via_dom(driver, root=None):
-    """Ищет текущий редактор по accessible label через Selenium execute_script."""
+    """Ищет текущий редактор по accessible label."""
     try:
+        if isinstance(driver, PlaywrightTab):
+            return driver.find_editor(MESSAGE_BOX_DISCOVERY_SCRIPT, root)
         return driver.execute_script(MESSAGE_BOX_DISCOVERY_SCRIPT, root)
     except WebDriverException:
         return None

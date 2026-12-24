@@ -1,10 +1,8 @@
-# ======================== СТАБИЛЬНАЯ ВЕРСИЯ С ИМИТАЦИЕЙ ЧЕЛОВЕКА ========================
+"""Разбор карточек LinkedIn и поиск вакансий в выделенной вкладке."""
 
 import json
 import os
-import random
 import re
-import time
 
 from urllib.parse import quote
 
@@ -17,15 +15,10 @@ from core.db import (
     update_cookies,
 )
 
-from core.driver_utils import (
-    check_for_captcha,
-    emulate_human_behavior,
-    init_driver,
-    BROWSER_FAILURES,
-    open_authenticated_browser,
-    open_working_tab,
-    random_sleep,
-)
+from core.browser_session import browser_sessions
+from core.browser_tab import SearchStopped
+from core.driver_utils import BROWSER_FAILURES, open_working_tab, random_sleep
+from core.page_guard import SessionBlockedError, ensure_not_blocked
 
 from core.linkedin_auth import (
     auth_site,
@@ -42,9 +35,7 @@ from vacancies.locators import (
 )
 
 from selenium.common.exceptions import NoSuchWindowException, TimeoutException
-from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
-from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 
 
@@ -652,6 +643,9 @@ def _apply_cookies_once(driver, cookies):
             for field in ("sameSite", "hostOnly", "storeId", "id", "session"):
                 c.pop(field, None)
 
+            expires = c.pop("expires", None)
+            if expires is not None and expires != -1:
+                c["expiry"] = expires
             if "expiry" in c:
                 try:
                     c["expiry"] = int(c["expiry"])
@@ -818,154 +812,84 @@ def ensure_authenticated(driver, tg_id):
 # ======================== ОСНОВНАЯ ФУНКЦИЯ ========================
 
 def run_linkedin_job_search(
-        tg_id,
-        live_session_manager,
-        headless=False,
-        max_retries=3,
-        on_jobs=None,
+        tg_id, live_session_manager, *, tab, max_retries=3, on_jobs=None, on_progress=None, stop_event=None,
 ):
-    """
-    Основная функция запуска парсинга.
-
-    Args:
-        tg_id: Telegram ID пользователя.
-        live_session_manager: сервис live-сессий.
-        headless: использовать headless режим.
-        max_retries: количество попыток открытия страницы.
-        on_jobs: callback, вызываемый после получения новой пачки вакансий.
-    """
-
+    """Владелец вкладки проверяет локаторы и освобождает её после поиска."""
     locators = load_locators()
-    driver = None
-
+    urls = generate_search_urls()
+    all_jobs = []
+    completed = 0
     live_session_manager.start(tg_id)
 
+    def stopped():
+        return stop_event is not None and stop_event.is_set()
+
     try:
-        driver, cookies = open_authenticated_browser(
-            init_driver, ensure_authenticated, tg_id, headless=headless
-        )
-
-        urls = generate_search_urls()
-        all_jobs = []
-        completed = 0
-
-        log(f"🔎 Уникальных поисковых запросов LinkedIn: {len(urls)}")
-
         for idx, search in enumerate(urls, 1):
+            if stopped():
+                break
+            if on_progress:
+                on_progress(idx, len(urls))
+            log(f"🔎 [{idx}/{len(urls)}] {search['position']} ({search['region']}, {search['tpr']})")
 
-            url = search["url"]
-
-            log(
-                f"➡ [{idx}/{len(urls)}] {search['position']} ({search['region']}, {search['tpr']})"
-            )
-
-            retry_count = 0
-            success = False
-
-            while retry_count < max_retries and not success:
-
+            for attempt in range(1, max_retries + 1):
+                if stopped():
+                    break
                 try:
-                    driver.get(url)
-
-                    random_sleep(2.0, 5.0)
-
-                    emulate_human_behavior(driver, "medium")
-
-                    if check_for_captcha(driver):
-                        random_sleep(2.0, 4.0)
-
-                    #
-                    # Если LinkedIn сразу показал баннер
-                    # "Нет подходящих вакансий",
-                    # то карточек здесь уже не будет.
-                    #
-                    if has_no_results(driver, locators):
-                        log("   ⚠ LinkedIn сообщает: Нет совпадений по запросу.")
-                        success = True
+                    # Проверка локаторов могла уже открыть этот же первый запрос.
+                    if idx != 1 or attempt != 1 or tab.current_url != search["url"]:
+                        tab.get(search["url"])
+                    ensure_not_blocked(tab)
+                    wait_for_job_signal(tab, locators, timeout=10)
+                    # Дожидаемся остальных карточек после появления первой.
+                    random_sleep(2.0, 3.0, stop_event)
+                    if stopped():
                         break
+                    ensure_not_blocked(tab)
+                    jobs = parse_job_cards(tab, locators)
+                except (SessionBlockedError, SearchStopped):
+                    raise
+                except Exception as error:
+                    log(f"Ошибка запроса вакансий ({attempt}/{max_retries}): {type(error).__name__}")
+                    if attempt < max_retries and not stopped():
+                        random_sleep(5, 10, stop_event)
+                        if attempt == 2 and not stopped():
+                            tab.reopen()
+                    continue
 
-                    wait_for_job_signal(driver, locators, timeout=10)
-                    jobs = parse_job_cards(driver, locators)
-
-                    if jobs:
-                        # В live-сессию записи добавляет on_jobs после проверки дублей.
-                        if on_jobs:
-                            on_jobs(jobs)
-
-                        all_jobs.extend(jobs)
-
-                    log(f"   ✔ Карточек после фильтра QA: {len(jobs)}")
-
-                    success = True
-
-                    random_sleep(3.0, 8.0)
-
-                except Exception as e:
-
-                    retry_count += 1
-
-                    log(
-                        f"   ❌ Ошибка ({retry_count}/{max_retries}): {str(e)[:150]}"
-                    )
-
-                    if retry_count < max_retries:
-
-                        time.sleep(random.randint(5, 10))
-
-                        if retry_count == 2:
-                            driver.quit()
-                            driver = None
-                            driver, cookies = open_authenticated_browser(
-                                init_driver, ensure_authenticated, tg_id, headless=headless
-                            )
-
-            if success:
+                # Ошибки сохранения или Telegram не должны повторять навигацию.
+                if jobs and on_jobs:
+                    on_jobs(jobs)
+                all_jobs.extend(jobs)
                 completed += 1
-            if idx < len(urls):
-                time.sleep(random.randint(5, 15))
-
-        log(f"Завершено запросов: {completed}/{len(urls)}. Карточек QA с повторами: {len(all_jobs)}")
+                break
+            if idx < len(urls) and not stopped():
+                random_sleep(5, 15, stop_event)
 
         live_session_manager.finish(tg_id)
-        if not completed:
+        if not completed and not stopped():
             return {"error": "Нет успешно выполненных запросов LinkedIn."}
-
-        try:
-            updated_cookies = driver.get_cookies()
-        except Exception:
-            updated_cookies = cookies
-
         return {
             "items": all_jobs,
             "requests_completed": completed,
             "requests_total": len(urls),
-            "cookies": updated_cookies,
         }
-
+    except SearchStopped:
+        live_session_manager.finish(tg_id)
+        raise
     except Exception:
         live_session_manager.clear(tg_id)
         raise
 
-    finally:
-        if driver is not None:
-            driver.quit()
-
-
-# ======================== ТОЧКА ВХОДА ДЛЯ ТЕСТИРОВАНИЯ ========================
 
 if __name__ == "__main__":
+    import sys
     from vacancies.live_jobs import LiveSessionManager
 
-    log("Запуск парсера в тестовом режиме...")
-
-    TEST_TG_ID = 7851460842  # замени при необходимости на свой Telegram ID
-
-    result = run_linkedin_job_search(
-        tg_id=TEST_TG_ID,
-        live_session_manager=LiveSessionManager(),
-        headless=False,
-        max_retries=2,
-    )
-
-    log("\nРезультаты парсинга:")
-    log(json.dumps(result, indent=2, ensure_ascii=False)[:1000])
+    user_id = int(sys.argv[1])
+    try:
+        with browser_sessions.tab(user_id) as page:
+            result = run_linkedin_job_search(user_id, LiveSessionManager(), tab=page, max_retries=2)
+        log(json.dumps(result, indent=2, ensure_ascii=False)[:1000])
+    finally:
+        browser_sessions.close()

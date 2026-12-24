@@ -1,8 +1,7 @@
-import time
-
 from telebot import types
 
 from core.bot_shared import remember_main_menu
+from core.button_tasks import acknowledge_first
 from core.notifications import info_keyboard, send_info
 
 from core.db import (
@@ -18,7 +17,7 @@ from core.db import (
 #  DELETE SITE CALLBACKS
 # ================================
 
-def register_delete_callbacks(bot, build_sites_keyboard):
+def register_delete_callbacks(bot, build_sites_keyboard, *, disconnect_linkedin=None):
     def restore_menu(tg_id, chat_id, message_id):
         bot.edit_message_text(
             "Главное меню", chat_id, message_id, reply_markup=build_sites_keyboard(tg_id)
@@ -26,10 +25,9 @@ def register_delete_callbacks(bot, build_sites_keyboard):
         remember_main_menu(tg_id, chat_id, message_id)
 
     @bot.callback_query_handler(func=lambda c: c.data.startswith("del_"))
+    @acknowledge_first(bot)
     def delete_site_data_request(call):
-        tg_id = call.from_user.id
         site = call.data.split("_", 1)[1]
-        bot.answer_callback_query(call.id)
 
         kb = types.InlineKeyboardMarkup()
         kb.add(
@@ -50,33 +48,25 @@ def register_delete_callbacks(bot, build_sites_keyboard):
         )
 
     @bot.callback_query_handler(func=lambda c: c.data.startswith("confirm_del_"))
+    @acknowledge_first(bot)
     def delete_site_data_confirm(call):
         tg_id = call.from_user.id
         site = call.data.split("_", 2)[2]
-        bot.answer_callback_query(call.id)
 
         chat_id = call.message.chat.id
         msg_id = call.message.message_id
 
-        frames = ["🗑 Удаление данных...", "🗑▫️▫️▫️", "🗑🔸▫️▫️", "🗑🔸🔸▫️",
-                  "🗑🔸🔸🔸", "🗑 Готово!"]
-
-        for frame in frames:
-            try:
-                bot.edit_message_text(frame, chat_id, msg_id)
-                time.sleep(0.25)
-            except:
-                pass
-
         clear_site_data(tg_id, site)
+        if site == "linkedin" and disconnect_linkedin:
+            disconnect_linkedin(tg_id)
 
         restore_menu(tg_id, chat_id, msg_id)
         send_info(bot, chat_id, f"🗑 Данные сайта {site} успешно удалены.")
 
     @bot.callback_query_handler(func=lambda c: c.data == "cancel_delete")
+    @acknowledge_first(bot, "Отменено.")
     def delete_cancel(call):
         tg_id = call.from_user.id
-        bot.answer_callback_query(call.id, "Отменено.")
 
         restore_menu(tg_id, call.message.chat.id, call.message.message_id)
 
@@ -86,9 +76,9 @@ def register_delete_callbacks(bot, build_sites_keyboard):
 # ================================
 def register_auto_search_callbacks(bot, build_sites_keyboard):
     @bot.callback_query_handler(func=lambda c: c.data == "toggle_auto_linkedin")
+    @acknowledge_first(bot)
     def toggle_auto(call):
         tg_id = call.from_user.id
-        bot.answer_callback_query(call.id)
 
         user = get_user(tg_id)
         if not user:
@@ -116,6 +106,7 @@ def register_auto_search_callbacks(bot, build_sites_keyboard):
 
 def register_new_jobs_callback(bot, enqueue_parse_task, get_site):
     @bot.callback_query_handler(func=lambda call: call.data == "search_new_jobs")
+    @acknowledge_first(bot)
     def search_new_jobs(call):
         tg_id = call.from_user.id
         chat_id = call.message.chat.id
@@ -123,10 +114,7 @@ def register_new_jobs_callback(bot, enqueue_parse_task, get_site):
         site = get_site(tg_id, "linkedin")
 
         if not site or not site.get("is_linked"):
-            bot.answer_callback_query(
-                call.id,
-                "⚠️ Сначала привяжите LinkedIn"
-            )
+            send_info(bot, chat_id, "⚠️ Сначала привяжите LinkedIn.")
             return
 
         queued = enqueue_parse_task(
@@ -135,10 +123,9 @@ def register_new_jobs_callback(bot, enqueue_parse_task, get_site):
             from_auto=False
         )
 
-        bot.answer_callback_query(
-            call.id,
-            "🔍 Запускаю поиск..." if queued else "⏳ Поиск уже выполняется, подождите."
-        )
+        # При успешной постановке в очередь статус пришлёт сам обработчик поиска.
+        if not queued:
+            send_info(bot, chat_id, "⏳ Поиск уже выполняется, подождите.")
 
 
 # ================================
@@ -171,12 +158,13 @@ def register_jobs_source_callback(
         специфика источника инкапсулирована здесь.
     precheck(tg_id) -> str | None — опциональная проверка перед показом
         (например, "сначала подключите LinkedIn"); если вернула текст —
-        вьювер не открывается, текст показывается всплывающим уведомлением.
+        вьювер не открывается, бот показывает уведомление с кнопкой «ОК».
     empty_message — что показать, если fetch_jobs() вернул пустой список.
     live — передаётся как есть в JobViewer.open.
     """
 
     @bot.callback_query_handler(func=lambda c: c.data == callback_data)
+    @acknowledge_first(bot)
     def _handler(call):
         tg_id = call.from_user.id
         chat_id = call.message.chat.id
@@ -184,16 +172,14 @@ def register_jobs_source_callback(
         if precheck:
             warning = precheck(tg_id)
             if warning:
-                bot.answer_callback_query(call.id, warning)
+                send_info(bot, chat_id, warning)
                 return
 
         jobs = fetch_jobs(tg_id)
 
         if not jobs:
-            bot.answer_callback_query(call.id, empty_message)
+            send_info(bot, chat_id, empty_message)
             return
-
-        bot.answer_callback_query(call.id)
 
         viewer_open(chat_id, tg_id, jobs, live=live)
 
@@ -268,9 +254,9 @@ def register_latest_jobs_callback(bot, viewer_open):
 def register_search_callbacks(bot, ask_password, add_site, get_user, init_user, enqueue_parse_task):
     # ----- CANCEL LOGIN -----
     @bot.callback_query_handler(func=lambda c: c.data == "cancel_login")
+    @acknowledge_first(bot)
     def cancel_login(call):
         chat_id = call.message.chat.id
-        bot.answer_callback_query(call.id)
         bot.clear_step_handler_by_chat_id(chat_id)
 
         bot.edit_message_text(
@@ -282,12 +268,16 @@ def register_search_callbacks(bot, ask_password, add_site, get_user, init_user, 
 
     # ----- SELECT SITE -----
     @bot.callback_query_handler(func=lambda c: c.data.startswith("site_"))
+    @acknowledge_first(bot)
     def site_select(call):
         tg_id = call.from_user.id
         chat_id = call.message.chat.id
-        bot.answer_callback_query(call.id)
 
         site = call.data.split("_", 1)[1].strip().lower()
+
+        if site == "hh":
+            send_info(bot, chat_id, "Эта функция в разработке.")
+            return
 
         user = get_user(tg_id)
         if not user:
@@ -324,20 +314,16 @@ def register_search_callbacks(bot, ask_password, add_site, get_user, init_user, 
 
     # ----- MANUAL SEARCH -----
     @bot.callback_query_handler(func=lambda c: c.data == "start_search")
+    @acknowledge_first(bot)
     def start(call):
 
         tg_id = call.from_user.id
         chat_id = call.message.chat.id
-        bot.answer_callback_query(call.id)
-
         site = get_site(tg_id, "linkedin")
         if not site or not site.get("is_linked"):
             bot.send_message(chat_id, "❌ Не авторизованы на LinkedIn.")
             return
 
         queued = enqueue_parse_task(chat_id, tg_id, from_auto=False)
-        send_info(
-            bot,
-            chat_id,
-            "🔍 Начинаю поиск вакансий…" if queued else "⏳ Поиск уже выполняется, подождите."
-        )
+        if not queued:
+            send_info(bot, chat_id, "⏳ Поиск уже выполняется, подождите.")

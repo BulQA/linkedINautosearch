@@ -8,39 +8,6 @@ from core.driver_utils import BROWSER_FAILURES, init_driver
 
 
 # -------------------------------------------------------------
-#  АНИМАЦИЯ ЗАГРУЗКИ (для бота)
-# -------------------------------------------------------------
-
-def linkedin_auth_animation(bot, chat_id, flag_running):
-    """Крутит анимацию пока flag_running[0] == True"""
-    frames = [
-        "🔵 LinkedIn\n▫️▫️▫️▫️▫️ Авторизация…",
-        "🔵 LinkedIn\n🔹▫️▫️▫️▫️ Авторизация…",
-        "🔵 LinkedIn\n🔹🔹▫️▫️▫️ Авторизация…",
-        "🔵 LinkedIn\n🔹🔹🔹▫️▫️ Авторизация…",
-        "🔵 LinkedIn\n🔹🔹🔹🔹▫️ Авторизация…",
-        "🔵 LinkedIn\n🔹🔹🔹🔹🔹 Авторизация…"
-    ]
-
-    msg = bot.send_message(chat_id, frames[0])
-    i = 0
-
-    while flag_running[0]:
-        try:
-            bot.edit_message_text(frames[i % len(frames)], chat_id, msg.message_id)
-        except Exception:
-            pass
-        i += 1
-        time.sleep(0.35)
-
-    # когда авторизация закончилась — удаляем сообщение
-    try:
-        bot.delete_message(chat_id, msg.message_id)
-    except Exception:
-        pass
-
-
-# -------------------------------------------------------------
 #  ANTI-DETECT ВСПОМОГАТЕЛЬНЫЕ
 # -------------------------------------------------------------
 

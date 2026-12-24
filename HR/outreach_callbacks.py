@@ -2,14 +2,14 @@
 
 import html
 import threading
-from contextlib import contextmanager
 from dataclasses import dataclass
-from itertools import cycle
 
 from telebot import types
 
+from core.button_tasks import run_button_task
 from core.console import log
 from core.db import get_site
+from core.loading import Loading, loading_frame, search_status
 from core.notifications import info_keyboard, send_info
 from HR.outreach_config import (
     DAILY_MESSAGE_LIMIT, MAX_TEMPLATE_LENGTH, ROLLING_WINDOW_HOURS,
@@ -17,7 +17,7 @@ from HR.outreach_config import (
 from HR.outreach_db import STATUS_EXISTING_CONVERSATION, STATUS_FAILED, STATUS_SENT
 from HR.outreach_models import render_message, validate_template
 from HR.outreach_service import (
-    STOP_BLOCKED, STOP_BY_USER, OutreachSummary, ScanResult, available_count,
+    STOP_BLOCKED, STOP_BY_USER, CampaignReport, OutreachSummary, ScanResult, available_count,
 )
 
 CB_START = "hr_outreach_start"
@@ -26,10 +26,9 @@ CB_CANCEL_TEMPLATE = "hr_outreach_cancel_template"
 CB_CANCEL_DRAFT = "hr_outreach_cancel_draft"
 CB_STOP = "hr_outreach_stop"
 
-SCAN_FRAME_SECONDS = 1.5
-SCAN_FRAMES = tuple(
-    f"🔎 Ищу HR в сети контактов  {dots}" for dots in ("●○○", "○●○", "○○●", "○●○")
-)
+SCAN_TITLE = "🔎 Ищу HR в сети контактов"
+CAMPAIGN_TITLE = "📨 Отправляю сообщения HR"
+CAMPAIGN_DETAILS = "Проверяю переписку перед отправкой…"
 
 TEMPLATE_PROMPT = (
     "✍️ Пришлите текст сообщения для HR.\n\n"
@@ -55,7 +54,7 @@ class Draft:
 
 
 class OutreachFlow:
-    def __init__(self, bot, service, browser_lock):
+    def __init__(self, bot, service, browser_lock=None):
         self._bot = bot
         self._service = service
         self._browser_lock = browser_lock
@@ -82,18 +81,28 @@ class OutreachFlow:
 
     def _on_start(self, call):
         tg_id = call.from_user.id
-        site = get_site(tg_id, "linkedin")
-
-        if not site or not site.get("is_linked"):
-            self._bot.answer_callback_query(call.id, "⚠️ Сначала подключите LinkedIn.")
-            return
-
-        if self._is_busy(tg_id):
+        if not self._try_lock(tg_id):
             self._bot.answer_callback_query(call.id, "⏳ Рассылка уже выполняется.")
             return
+        try:
+            self._bot.answer_callback_query(call.id)
+            run_button_task(self._bot, tg_id, self._start_dialog, tg_id, call.message.chat.id)
+        except Exception:
+            self._unlock(tg_id)
+            raise
 
-        self._bot.answer_callback_query(call.id)
-        chat_id = call.message.chat.id
+    def _start_dialog(self, tg_id, chat_id):
+        try:
+            self._prepare_template(tg_id, chat_id)
+        finally:
+            self._unlock(tg_id)
+
+    def _prepare_template(self, tg_id, chat_id):
+        site = get_site(tg_id, "linkedin")
+        if not site or not site.get("is_linked"):
+            send_info(self._bot, chat_id, "⚠️ Сначала подключите LinkedIn.")
+            return
+
         try:
             summary = self._service.recent_summary(tg_id)
             if summary is not None:
@@ -102,7 +111,8 @@ class OutreachFlow:
             self._report_error(chat_id, "Не удалось показать сводку по HR", error)
             return
 
-        self._drafts.pop(tg_id, None)
+        with self._state_lock:
+            self._drafts.pop(tg_id, None)
         previous_prompt = self._template_prompts.pop(tg_id, None)
         if previous_prompt:
             self._set_step_markup(*previous_prompt)
@@ -165,52 +175,21 @@ class OutreachFlow:
 
     # ======================== ШАГ 2: скан сети и превью ========================
 
-    @contextmanager
-    def _scan_animation(self, chat_id):
-        try:
-            status = self._bot.send_message(chat_id, SCAN_FRAMES[0], timeout=3)
-        except Exception as error:
-            log(f"Не удалось показать индикатор поиска HR: {error}")
-            yield
-            return
-
-        stop = threading.Event()
-
-        def animate():
-            frames = cycle(SCAN_FRAMES)
-            next(frames)  # Первый кадр уже отправлен.
-            while not stop.wait(SCAN_FRAME_SECONDS):
-                try:
-                    self._bot.edit_message_text(
-                        next(frames), chat_id, status.message_id, timeout=3,
-                    )
-                except Exception as error:
-                    log(f"Не удалось обновить индикатор поиска HR: {error}")
-                    return
-
-        worker = threading.Thread(target=animate, daemon=True)
-        worker.start()
-        try:
-            yield
-        finally:
-            stop.set()
-            worker.join()
-            try:
-                self._bot.delete_message(chat_id, status.message_id, timeout=3)
-            except Exception as error:
-                log(f"Не удалось убрать индикатор поиска HR: {error}")
-                self._edit_quietly("Поиск HR завершён.", chat_id, status.message_id, info_keyboard())
-
     def _scan(self, chat_id, tg_id, template):
         try:
-            with self._scan_animation(chat_id), self._browser_lock:
-                scan = self._service.find_candidates(tg_id)
+            with search_status(self._bot, chat_id, tg_id, SCAN_TITLE) as (status, stop):
+                with status.browser_slot(self._browser_lock) as ready:
+                    if ready:
+                        scan = self._service.find_candidates(tg_id, stop_event=stop)
         except Exception as error:
             self._unlock(tg_id)
             self._report_error(chat_id, "Ошибка сканирования", error)
             return
 
         try:
+            if stop.is_set():
+                send_info(self._bot, chat_id, "Поиск HR-контактов остановлен.")
+                return
             if not scan.candidates:
                 send_info(self._bot, chat_id, self._format_scan_report(scan, available=0))
                 return
@@ -225,12 +204,13 @@ class OutreachFlow:
             )
             if not available:
                 return
-            self._drafts[tg_id] = Draft(
-                template,
-                scan.candidates,
-                preview.message_id,
-                confirmed_limit=available,
-            )
+            with self._state_lock:
+                self._drafts[tg_id] = Draft(
+                    template,
+                    scan.candidates,
+                    preview.message_id,
+                    confirmed_limit=available,
+                )
         except Exception as error:
             self._report_error(chat_id, "Не удалось показать результаты сканирования", error)
         finally:
@@ -257,7 +237,7 @@ class OutreachFlow:
         available = available_count(len(scan.candidates), remaining)
         if scan.total_connections is None:
             scan_details = (
-                f"Сохранённых HR для проверки: <b>{len(scan.candidates)}</b>\n"
+                f"Готовых HR для рассылки: <b>{len(scan.candidates)}</b>\n"
                 f"{self._format_available(available)}\n\n"
             )
         else:
@@ -275,7 +255,8 @@ class OutreachFlow:
             + f"📝 Пример для первого контакта:\n<i>{sample}</i>\n\n"
             "После подтверждения проверю каждого по очереди. "
             "Если переписки нет, сразу отправлю сообщение. "
-            "Если переписка есть или проверка не удалась, пропущу контакт.\n\n"
+            "Если переписка есть, пропущу контакт. При ошибке проверки или отправки "
+            "оставлю его в очереди до следующей рассылки.\n\n"
             + self._format_limit("До рассылки", remaining)
         )
 
@@ -300,34 +281,46 @@ class OutreachFlow:
     def _on_confirm(self, call):
         tg_id = call.from_user.id
         chat_id = call.message.chat.id
-        draft = self._drafts.get(tg_id)
-
-        if draft is None or draft.preview_message_id != call.message.message_id:
-            self._bot.answer_callback_query(call.id, "⚠️ Черновик устарел. Начните заново.")
-            return
-
-        self._drafts.pop(tg_id, None)
-
-        if not self._try_lock(tg_id):
-            self._drafts[tg_id] = draft
-            self._bot.answer_callback_query(call.id, "⏳ Рассылка уже выполняется.")
-            return
+        # Только одно из двух быстрых нажатий может забрать черновик.
+        with self._state_lock:
+            draft = self._drafts.get(tg_id)
+            if draft is None or draft.preview_message_id != call.message.message_id:
+                warning = "⚠️ Черновик устарел. Начните заново."
+            elif tg_id in self._busy:
+                warning = "⏳ Рассылка уже выполняется."
+            else:
+                self._drafts.pop(tg_id)
+                self._busy.add(tg_id)
+                warning = None
+        if warning:
+            return self._bot.answer_callback_query(call.id, warning)
 
         try:
             self._bot.answer_callback_query(call.id)
-            progress = self._bot.send_message(
-                chat_id, "📨 Проверяю диалоги и отправляю сообщения…", reply_markup=self._stop_keyboard()
-            )
+            run_button_task(self._bot, tg_id, self._start_campaign, chat_id, tg_id, draft)
         except Exception as error:
+            self._restore_draft(chat_id, tg_id, draft, error)
+
+    def _restore_draft(self, chat_id, tg_id, draft, error):
+        with self._state_lock:
             self._drafts[tg_id] = draft
-            self._unlock(tg_id)
-            self._report_error(chat_id, "Не удалось запустить рассылку", error)
+            self._busy.discard(tg_id)
+        self._report_error(chat_id, "Не удалось запустить рассылку", error)
+
+    def _start_campaign(self, chat_id, tg_id, draft):
+        try:
+            progress = self._bot.send_message(
+                chat_id, loading_frame(CAMPAIGN_TITLE, CAMPAIGN_DETAILS),
+                parse_mode="HTML", reply_markup=self._stop_keyboard(), timeout=3,
+            )
+            threading.Thread(
+                target=self._send, args=(chat_id, tg_id, draft, progress.message_id), daemon=True
+            ).start()
+        except Exception as error:
+            self._restore_draft(chat_id, tg_id, draft, error)
             return
 
-        threading.Thread(
-            target=self._send, args=(chat_id, tg_id, draft, progress.message_id), daemon=True
-        ).start()
-        self._set_step_markup(chat_id, call.message.message_id, info_keyboard())
+        self._set_step_markup(chat_id, draft.preview_message_id, info_keyboard())
 
     def _send(self, chat_id, tg_id, draft, progress_message_id):
         stop_event = threading.Event()
@@ -342,21 +335,27 @@ class OutreachFlow:
                 result = "⚠️ Ошибка проверки"
             else:
                 result = "⚠️ Ошибка отправки"
-            self._edit_quietly(
-                f"📨 Проверено контактов: {done}/{total}\n"
-                f"{result} — {html.escape(contact.full_name)}",
-                chat_id, progress_message_id, self._stop_keyboard(),
-            )
+            indicator.update(f"Обработано контактов: {done}/{total}\n{result} — {contact.full_name}")
 
         try:
-            with self._browser_lock:
-                report = self._service.send_campaign(
-                    tg_id, draft.candidates, draft.template, stop_event, show_progress,
-                    confirmed_limit=draft.confirmed_limit,
-                )
+            with Loading(
+                self._bot, chat_id, CAMPAIGN_TITLE, details=CAMPAIGN_DETAILS,
+                message_id=progress_message_id, reply_markup=self._stop_keyboard(),
+                stop_event=stop_event, already_shown=True,
+            ) as indicator, indicator.browser_slot(self._browser_lock) as ready:
+                if ready:
+                    report = self._service.send_campaign(
+                        tg_id, draft.candidates, draft.template, stop_event, show_progress,
+                        confirmed_limit=draft.confirmed_limit,
+                    )
+                else:
+                    report = CampaignReport(stop_reason=STOP_BY_USER, unprocessed=len(draft.candidates))
         except Exception as error:
-            self._set_step_markup(chat_id, progress_message_id)
-            self._report_error(chat_id, "Ошибка рассылки", error)
+            log(f"Ошибка рассылки: {type(error).__name__}")
+            self._edit_quietly(
+                f"⚠️ Ошибка рассылки:\n<code>{html.escape(str(error))}</code>",
+                chat_id, progress_message_id, info_keyboard(),
+            )
             return
         finally:
             self._stop_events.pop(tg_id, None)
@@ -380,6 +379,13 @@ class OutreachFlow:
 
         if report.stop_reason in STOP_NOTES:
             lines.append(STOP_NOTES[report.stop_reason])
+
+        retries = report.check_errors + report.failed
+        if retries:
+            lines.append(
+                f"В очереди на повтор после ошибок: {retries}. "
+                "Перед следующей отправкой заново проверю переписку."
+            )
 
         if report.deferred_by_daily_limit:
             lines.append(
@@ -421,7 +427,8 @@ class OutreachFlow:
         self._template_prompts.pop(tg_id, None)
         self._bot.clear_step_handler_by_chat_id(chat_id)
         self._bot.answer_callback_query(call.id, "Ввод сообщения отменён.")
-        self._edit_quietly(
+        run_button_task(
+            self._bot, tg_id, self._edit_quietly,
             "❌ Создание HR-рассылки отменено.",
             chat_id,
             call.message.message_id,
@@ -431,14 +438,18 @@ class OutreachFlow:
     def _on_cancel_draft(self, call):
         tg_id = call.from_user.id
         chat_id = call.message.chat.id
-        draft = self._drafts.get(tg_id)
-        if draft is None or draft.preview_message_id != call.message.message_id:
+        with self._state_lock:
+            draft = self._drafts.get(tg_id)
+            current = draft is not None and draft.preview_message_id == call.message.message_id
+            if current:
+                self._drafts.pop(tg_id)
+        if not current:
             self._bot.answer_callback_query(call.id, "Этот предпросмотр уже устарел.")
             return
 
-        self._drafts.pop(tg_id, None)
         self._bot.answer_callback_query(call.id, "Отменено.")
-        self._edit_quietly(
+        run_button_task(
+            self._bot, tg_id, self._edit_quietly,
             "❌ HR-рассылка отменена.",
             chat_id,
             call.message.message_id,
@@ -499,5 +510,5 @@ class OutreachFlow:
             log(f"Не удалось обновить сообщение: {error}")
 
 
-def register_outreach_callbacks(bot, service, browser_lock):
+def register_outreach_callbacks(bot, service, browser_lock=None):
     OutreachFlow(bot, service, browser_lock).register()

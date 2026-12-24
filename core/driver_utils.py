@@ -22,6 +22,7 @@ import random
 import re
 import subprocess
 import time
+from contextlib import contextmanager
 
 import undetected_chromedriver as uc
 from selenium.common.exceptions import InvalidSessionIdException, NoSuchWindowException, TimeoutException
@@ -74,6 +75,16 @@ def open_authenticated_browser(factory, authenticate, tg_id, **options):
                     "Повторите операцию через меню бота."
                 ) from error
             log("Перезапускаю Chrome с чистым профилем (1/1).", flush=True)
+
+
+@contextmanager
+def authenticated_browser(factory, authenticate, tg_id, **options):
+    """Закрывает браузер и при ошибке, не повторяя действия после входа."""
+    driver, _ = open_authenticated_browser(factory, authenticate, tg_id, **options)
+    try:
+        yield driver
+    finally:
+        _quit_safely(driver)
 
 
 def open_working_tab(driver, timeout=5):
@@ -191,9 +202,13 @@ def init_driver(headless=False):
 
 # ======================== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ========================
 
-def random_sleep(min_seconds=0.5, max_seconds=3.0):
+def random_sleep(min_seconds=0.5, max_seconds=3.0, stop_event=None):
     """Случайная пауза для имитации человеческого поведения."""
-    time.sleep(random.uniform(min_seconds, max_seconds))
+    delay = random.uniform(min_seconds, max_seconds)
+    if stop_event is not None:
+        stop_event.wait(delay)
+    else:
+        time.sleep(delay)
 
 
 def get_random_window_size():

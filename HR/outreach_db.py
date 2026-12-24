@@ -15,6 +15,9 @@ STATUS_SEND_FAILED = "send_failed"
 STATUS_EXISTING_CONVERSATION = "existing_conversation"
 STATUS_CANDIDATE = "candidate"
 
+RETRY_STATUSES = {STATUS_FAILED, STATUS_SEND_FAILED}
+QUEUE_STATUSES = {STATUS_CANDIDATE, *RETRY_STATUSES}
+
 outreach_table = db.table("outreach_log")
 LogQuery = Query()
 
@@ -49,12 +52,14 @@ def _records_by_profile(tg_id: int) -> dict[str, dict]:
 
 
 def get_profile_counts(tg_id: int) -> Counter[str]:
-    """Постановка в очередь сама по себе не исправляет ошибку прошлой проверки."""
+    """Ошибки сохраняют свой тип и одновременно занимают одно место в очереди."""
     counts = Counter()
     for record in _records_by_profile(tg_id).values():
         status = record["status"]
         if status != STATUS_SENT or _confirmed_send(record):
             counts[status] += 1
+        if status in RETRY_STATUSES:
+            counts[STATUS_CANDIDATE] += 1
         if status == STATUS_CANDIDATE and record.get("previous_check_failed"):
             counts[STATUS_FAILED] += 1
     return counts
@@ -72,18 +77,33 @@ def was_contacted(tg_id: int, profile_url: str) -> bool:
     return normalize_profile_url(profile_url) in get_contacted_statuses(tg_id)
 
 
+def _contact(url: str, record: dict) -> Contact:
+    return Contact(
+        full_name=record.get("full_name", ""),
+        profile_url=url,
+        headline=record.get("headline", ""),
+        location=record.get("location", ""),
+    )
+
+
 def get_cached_candidates(tg_id: int) -> list[Contact]:
-    """Последнее состояние каждого контакта: вернёт только ожидающих отправки кандидатов."""
-    return [
-        Contact(
-            full_name=record.get("full_name", ""),
-            profile_url=url,
-            headline=record.get("headline", ""),
-            location=record.get("location", ""),
-        )
+    """Сначала необработанные HR, затем повторы от самой давней ошибки к последней."""
+    queued = [
+        (url, record)
         for url, record in _records_by_profile(tg_id).items()
-        if record.get("status") == STATUS_CANDIDATE
+        if record["status"] in QUEUE_STATUSES
     ]
+    queued.sort(key=lambda item: (item[1]["status"] in RETRY_STATUSES, item[1].get("timestamp", 0)))
+    return [_contact(url, record) for url, record in queued]
+
+
+def get_network_sources(tg_id: int) -> tuple[list[Contact], list[Contact]]:
+    """Для просмотра сети подходят и HR, с которыми уже закончили работу в рассылке."""
+    queued, processed = [], []
+    for url, record in _records_by_profile(tg_id).items():
+        group = queued if record["status"] in QUEUE_STATUSES else processed
+        group.append(_contact(url, record))
+    return queued, processed
 
 
 def _outreach_record(tg_id: int, contact: Contact, status: str) -> dict:

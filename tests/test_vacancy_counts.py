@@ -1,10 +1,11 @@
-from unittest.mock import Mock
+from threading import Event
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from tinydb import TinyDB
 from tinydb.storages import MemoryStorage
 
-from core import callbacks, db, linkedin_parser
+from core import callbacks, db, linkedin_parser, loading
 from core.notifications import CB_DISMISS_INFO
 from vacancies.job_viewer import JobViewer
 from vacancies.live_jobs import LiveSessionManager
@@ -43,6 +44,8 @@ def app(monkeypatch, clock):
     import bot
 
     monkeypatch.setattr(bot, "bot", Mock())
+    monkeypatch.setattr(bot, "browser_sessions", MagicMock())
+    monkeypatch.setattr(bot, "check_and_fix_locators", Mock(return_value=True))
     monkeypatch.setattr(bot, "time", clock)
     monkeypatch.setattr(bot, "live_session_manager", LiveSessionManager())
     monkeypatch.setattr(bot, "refresh_all_main_menus", Mock())
@@ -50,9 +53,11 @@ def app(monkeypatch, clock):
 
 
 def fake_search(*pages):
-    def search(tg_id, live_session_manager, on_jobs):
+    def search(tg_id, live_session_manager, on_jobs, on_progress=None, **kwargs):
         live_session_manager.start(tg_id)
-        for page in pages:
+        for number, page in enumerate(pages, 1):
+            if on_progress:
+                on_progress(number, len(pages))
             on_jobs(page)
         live_session_manager.finish(tg_id)
         return {"items": [job for page in pages for job in page]}
@@ -115,13 +120,59 @@ def test_search_info_can_be_dismissed_but_errors_have_no_buttons(app, monkeypatc
     monkeypatch.setattr(app, "run_linkedin_job_search", fake_search([]))
     app.run_search_async(42, 42)
     start, empty = app.bot.send_message.call_args_list
-    for notice in (start, empty):
-        assert notice.kwargs["reply_markup"].keyboard[0][0].callback_data == CB_DISMISS_INFO
+    assert start.kwargs["reply_markup"].keyboard[0][0].callback_data.startswith(loading.STOP_SEARCH)
+    assert empty.kwargs["reply_markup"].keyboard[0][0].callback_data == CB_DISMISS_INFO
 
     monkeypatch.setattr(app, "run_linkedin_job_search", Mock(side_effect=RuntimeError("failed")))
     app.run_search_async(42, 42)
     assert "Ошибка работы парсера" in app.bot.send_message.call_args.args[1]
     assert "reply_markup" not in app.bot.send_message.call_args.kwargs
+
+
+def test_manual_search_animates_from_locator_check_through_last_query(app, monkeypatch):
+    monkeypatch.setattr(loading, "FRAME_SECONDS", 0.01)
+    checking, saved = Event(), Event()
+    app.bot.send_message.return_value.message_id = 71
+
+    def edit(text, *args, **kwargs):
+        if "Проверяю страницу" in text:
+            checking.set()
+        if "запрос: 2 из 2" in text and "Добавлено в общую базу: 1" in text:
+            saved.set()
+
+    def search(tg_id, live_session_manager, on_jobs, on_progress, *, tab, stop_event):
+        assert tab is app.browser_sessions.tab.return_value.__enter__.return_value
+        assert not stop_event.is_set()
+        result = fake_search([], [job(1), job(1)])(tg_id, live_session_manager, on_jobs, on_progress)
+        assert saved.wait(2)
+        return result
+
+    app.bot.edit_message_text.side_effect = edit
+    monkeypatch.setattr(app, "check_and_fix_locators", lambda tab: checking.wait(2))
+    monkeypatch.setattr(app, "run_linkedin_job_search", search)
+    app.run_search_async(42, 42)
+    assert checking.is_set() and saved.is_set()
+    assert all(edit.args[1:] == (42, 71) for edit in app.bot.edit_message_text.call_args_list)
+    assert [call[0] for call in app.bot.method_calls][-2:] == ["delete_message", "send_message"]
+    assert "для вас: 1" in app.bot.send_message.call_args.args[1]
+
+
+def test_auto_search_has_no_animation_even_during_locator_check(app, monkeypatch):
+    monkeypatch.setattr(app, "check_and_fix_locators", lambda tab: True)
+    monkeypatch.setattr(app, "run_linkedin_job_search", fake_search([]))
+    app.run_search_async(42, 42, from_auto=True)
+    assert not app.bot.method_calls
+
+
+def test_failed_locator_check_clears_animation_before_error(app, monkeypatch):
+    monkeypatch.setattr(app, "check_and_fix_locators", lambda tab: False)
+    search = Mock()
+    monkeypatch.setattr(app, "run_linkedin_job_search", search)
+    app.run_search_async(42, 42)
+    search.assert_not_called()
+    app.browser_sessions.tab.return_value.__exit__.assert_called_once()
+    assert [c[0] for c in app.bot.method_calls][-2:] == ["delete_message", "send_message"]
+    assert "изменил структуру" in app.bot.send_message.call_args.args[1]
 
 
 def test_viewer_counter_does_not_advance_on_failed_edit_or_stale_click():
@@ -245,15 +296,15 @@ def test_empty_search_and_failed_request_have_different_totals(monkeypatch, empt
     request = {"url": "offline", "position": "QA", "region": "GE", "tpr": "r3600"}
     monkeypatch.setattr(linkedin_parser, "load_locators", lambda: {})
     monkeypatch.setattr(linkedin_parser, "generate_search_urls", lambda: [request])
-    monkeypatch.setattr(linkedin_parser, "open_authenticated_browser", lambda *_a, **_k: (driver, []))
     monkeypatch.setattr(linkedin_parser, "has_no_results", lambda *_: empty_banner)
     monkeypatch.setattr(linkedin_parser, "candidate_list", lambda *_: [".card"])
     monkeypatch.setattr(linkedin_parser, "WebDriverWait", Mock())
     monkeypatch.setattr(linkedin_parser, "random_sleep", Mock())
-    monkeypatch.setattr(linkedin_parser, "check_for_captcha", Mock(return_value=False))
-    monkeypatch.setattr(linkedin_parser, "emulate_human_behavior", Mock())
+    driver.current_url = "https://www.linkedin.com/jobs/search/"
     sessions = LiveSessionManager()
-    result = linkedin_parser.run_linkedin_job_search(42, sessions, max_retries=1)
+    progress = Mock()
+    result = linkedin_parser.run_linkedin_job_search(42, sessions, tab=driver, max_retries=1, on_progress=progress)
+    progress.assert_called_once_with(1, 1)
     assert sessions.is_finished(42)
     if empty_banner:
         assert result["requests_completed"] == result["requests_total"] == 1
@@ -263,7 +314,7 @@ def test_empty_search_and_failed_request_have_different_totals(monkeypatch, empt
 
 
 def test_incomplete_search_shows_request_count_and_does_not_claim_full_results(app, monkeypatch):
-    def partial(tg_id, live_session_manager, on_jobs):
+    def partial(tg_id, live_session_manager, on_jobs, on_progress=None, **kwargs):
         on_jobs([job(1)])
         return {"items": [job(1)], "requests_completed": 2, "requests_total": 3}
 

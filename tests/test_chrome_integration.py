@@ -204,9 +204,9 @@ def test_hr_campaign_opens_each_dialog_once_and_sends_before_selecting_next(site
     ]
     monkeypatch.setattr(message_sender, "COMPOSE_URL", site + "/messaging/compose/?campaign")
     monkeypatch.setattr(message_sender, "random_sleep", lambda *_: None)
-    monkeypatch.setattr(outreach_service, "collect_connections", lambda _: contacts)
+    monkeypatch.setattr(outreach_service, "collect_connections", lambda _, stop_event: contacts)
     service = outreach_service.OutreachService(Mock(), locators_loader=lambda: DEFAULT_LOCATORS)
-    monkeypatch.setattr(service, "_browser", lambda _: nullcontext(driver))
+    monkeypatch.setattr(service, "_browser", lambda _, **kw: nullcontext(driver))
     with TinyDB(storage=MemoryStorage) as memory:
         monkeypatch.setattr(outreach_db, "outreach_table", memory.table("outreach_log"))
         scan = service.find_candidates(42)
@@ -308,3 +308,118 @@ def test_linkedin_component_cards_and_empty_search_in_chrome(site, launch):
     assert not locator_watchdog._can_read_jobs(driver, locators)
     with pytest.raises(LookupError):
         linkedin_parser.parse_job_cards(driver, locators)
+
+
+def test_invitation_dialog_cannot_borrow_buttons_from_another_root(site, launch):
+    from HR.invitations import cards, linkedin
+    from HR.outreach_models import Contact
+
+    driver = launch()
+    driver.get(site)
+    member = cards.Member("1", Contact("Test Person", "", "HR"))
+    driver.execute_script("""
+        document.body.innerHTML = '<button>Отправить без заметки</button><div id="outlet"></div>';
+        const host = document.getElementById('outlet');
+        const shadow = host.attachShadow({mode: 'open'});
+        shadow.innerHTML = '<div role="dialog">Приглашение для Test Person<button>Персонализировать</button></div>';
+    """)
+    dialog = driver.execute_script(cards.READ_PAGE)["dialog"]
+    assert [b["text"] for b in dialog["buttons"]] == ["Персонализировать"]
+    with pytest.raises(linkedin.RecipientError, match="кнопку"):
+        linkedin._no_note_button(dialog, member)
+
+    driver.execute_script("""
+        const prompt = document.getElementById('outlet').shadowRoot.querySelector('[role=dialog]');
+        prompt.insertAdjacentHTML('beforeend', '<button>Отправить без заметки</button>');
+        document.body.insertAdjacentHTML('beforeend', '<div role="dialog">Другое окно</div>');
+    """)
+    dialog = driver.execute_script(cards.READ_PAGE)["dialog"]
+    assert dialog["ambiguous"] and not dialog["buttons"]
+    with pytest.raises(linkedin.RecipientError, match="несколько окон"):
+        linkedin._no_note_button(dialog, member)
+    driver.execute_script("document.getElementById('outlet').setAttribute('aria-hidden', 'true')")
+    assert driver.execute_script(cards.READ_PAGE)["dialog"]["text"] == "Другое окно"
+
+
+@pytest.mark.parametrize("shadow", [False, True], ids=["document", "shadow-dom"])
+def test_expand_network_from_connections_to_verified_invitations(site, launch, monkeypatch, shadow):
+    from contextlib import nullcontext
+    from urllib.parse import urlsplit
+
+    from tinydb import TinyDB
+    from tinydb.storages import MemoryStorage
+
+    from HR import connections_parser, outreach_db
+    from HR.hr_filter import HrContactFilter, load_filter_config
+    from HR.invitations import cache, history, linkedin, service
+    from HR.outreach_models import Contact
+
+    chrome = launch()
+    chrome.implicitly_wait(0)
+    chrome.get(site)
+    markup = (Path(__file__).parent / "fixtures" / "network.html").read_text(encoding="utf-8")
+    chrome.execute_script("document.open(); document.write(arguments[0]); document.close()", markup)
+    chrome.execute_script("window.useShadow = arguments[0]", shadow)
+    origin = "https://www.linkedin.com"
+    network_id = linkedin.network_id
+    monkeypatch.setattr(linkedin, "network_id", lambda url: network_id(url.replace(site, origin)))
+    monkeypatch.setattr(connections_parser, "random_sleep", lambda *_: None)
+
+    class LocalBrowser:
+        find_elements = chrome.find_elements
+        execute_script = chrome.execute_script
+
+        @property
+        def current_url(self):
+            return chrome.current_url.replace(site, origin)
+
+        def get(self, url):
+            assert urlsplit(url).netloc == "www.linkedin.com"
+            chrome.execute_script("render(arguments[0])", url.removeprefix(origin))
+
+    browser = LocalBrowser()
+    invitations = service.InvitationService(HrContactFilter(load_filter_config()))
+    monkeypatch.setattr(invitations, "_browser", lambda _, **kw: nullcontext(browser))
+    with TinyDB(storage=MemoryStorage) as memory:
+        account = {"is_linked": True, "login": "test@example.org"}
+        monkeypatch.setattr(cache, "cache_table", memory.table("invitation_cache"))
+        monkeypatch.setattr(cache, "get_site", lambda *_: account)
+        monkeypatch.setattr(history, "invitation_log", memory.table("invites"))
+        monkeypatch.setattr(outreach_db, "outreach_table", memory.table("outreach_log"))
+        first = invitations.find_candidates(42, threading.Event(), requested=1, load_contacts=True)
+        assert first.pages == 1 and [c.member.member_id for c in first.candidates] == ["2"]
+        assert chrome.execute_script("return events.splice(0)") == ["open network"]
+        other = Contact("Another HR", origin + "/in/other", "HR Director")
+        outreach_db.save_candidates(42, [first.source, other])
+        monkeypatch.setattr(service.random, "sample", lambda items, n: items[:n])
+        scan = invitations.find_candidates(42, threading.Event(), requested=3)
+        assert scan.networks == {"ACoSource": first.source, "ACoOther": other}
+        assert scan.cached == 1 and scan.pages == 2
+        assert [c.member.member_id for c in scan.candidates] == ["2", "5", "6"]
+        assert chrome.execute_script("return events") == ["open other"]
+        # Отмена предпросмотра. Новый запрос не должен даже открывать Chrome.
+        with monkeypatch.context() as guard:
+            guard.setattr(invitations, "_browser", lambda _: pytest.fail("Повторное сканирование сетей"))
+            repeated = invitations.find_candidates(42, threading.Event(), requested=3)
+        assert repeated.cached == 3 and repeated.candidates == scan.candidates
+        report = invitations.send(42, repeated.candidates, threading.Event(), lambda *_: None, scan=repeated)
+        assert report == service.Report(sent=3)
+        assert chrome.execute_script("return events.splice(0)") == [
+            "open other", "click 2", "click 5", "send 5", "click 6", "send 6",
+        ]
+        assert [r["status"] for r in history.invitation_log.all()] == ["sent", "sent", "sent"]
+        outreach_db.record_outreach(42, first.source, outreach_db.STATUS_SENT, verified=True)
+        outreach_db.record_outreach(42, other, outreach_db.STATUS_EXISTING_CONVERSATION)
+        monkeypatch.setattr(service, "collect_connections", lambda *_a, **_kw: pytest.fail("Лишний сбор контактов"))
+        remaining = invitations.find_candidates(42, threading.Event(), requested=1)
+        assert remaining.cached == 1 and remaining.pages == 0
+        assert [c.member.member_id for c in remaining.candidates] == ["7"]
+        assert not outreach_db.get_cached_candidates(42)
+        assert chrome.execute_script("return events.splice(0)") == []
+        monkeypatch.setattr(linkedin, "WAIT_SECONDS", 1)
+        refill = invitations.send(42, remaining.candidates, threading.Event(), lambda *_: None, scan=remaining)
+        assert refill.sent == refill.replacements == 1 and not refill.stop_reason
+        assert refill.unconfirmed == [remaining.candidates[0].member.contact]
+        assert chrome.execute_script("return events") == ["click 7", "click 8"]
+        assert [r["status"] for r in history.invitation_log.all()][-2:] == ["unconfirmed", "sent"]
+        assert not cache.cache_table.all()

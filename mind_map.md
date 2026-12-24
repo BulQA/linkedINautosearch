@@ -10,6 +10,8 @@ mindmap
     bot.py[точка запуска Telegram-бота]
     core[общее ядро]
       callbacks[обработчики Telegram]
+      button_tasks[очередь действий пользователя]
+      loading[анимация долгих задач в Telegram]
       db[TinyDB и шифрование учётных данных]
       driver_utils[Chrome и Selenium]
       linkedin_auth[авторизация LinkedIn]
@@ -28,6 +30,13 @@ mindmap
       outreach_service[сценарий сканирования и отправки]
       message_sender[отправка сообщения]
       outreach_db[журнал отправок]
+      invitations[Расширить сеть контактов]
+        callbacks[количество приглашений, выбор HR по страницам и подтверждение]
+        service[поиск уникальных получателей в сетях HR из очереди]
+        linkedin[профиль, страницы контактов и приглашения]
+        cards[карточки участников]
+        cache[необработанные HR и страница для продолжения поиска]
+        history[отдельный журнал приглашений]
     database_json[локальное хранилище]
     config[зависимости и локальные настройки]
 ```
@@ -58,11 +67,15 @@ mindmap
 - `from core.bot_shared import AUTO_SEARCH_INTERVAL, remember_main_menu, get_main_menu, all_main_menu_tg_ids`
 - `from core.callbacks import register_archive_jobs_callback, register_auto_search_callbacks, register_delete_callbacks, register_fresh_jobs_callback, register_latest_jobs_callback, register_new_jobs_callback, register_search_callbacks`
 - `from core.db import add_sent_links, add_site, get_fresh_vacancies, get_sent_links, get_site, get_user, get_users_with_auto_search, init_user, reset_user_session, save_fresh_vacancies, move_fresh_to_archive, cleanup_archive, set_linked, update_cookies, update_last_search_ts, get_fresh_vacancies_count`
-- `from core.linkedin_auth import auth_site, linkedin_auth_animation`
+- `from core.linkedin_auth import auth_site`
 - `from core.linkedin_parser import run_linkedin_job_search`
+- `from core.loading import Loading`
+- `from core.notifications import info_keyboard, register_info_callback, send_info`
 - `from core.locator_watchdog import check_and_fix_locators`
 - `from dotenv import load_dotenv`
 - `from HR.hr_filter import HrContactFilter, load_filter_config`
+- `from HR.invitations.callbacks import CB_START as HR_INVITE_CALLBACK, InvitationFlow`
+- `from HR.invitations.service import InvitationService`
 - `from HR.outreach_callbacks import CB_START as HR_OUTREACH_CALLBACK, register_outreach_callbacks`
 - `from HR.outreach_service import OutreachService`
 - `from queue import Queue`
@@ -86,7 +99,9 @@ mindmap
 - `start_cmd()`
 - `ask_password()`
 - `finalize_auth()`
+- `_locators_ready()`
 - `run_search_async()`
+- `run_search_async.show_progress()`
 - `run_search_async.on_jobs_batch()`
 - `parse_worker()`
 - `auto_search_loop()`
@@ -108,6 +123,10 @@ mindmap
 - `remember_main_menu()`
 - `get_main_menu()`
 - `all_main_menu_tg_ids()`
+
+### `core/button_tasks.py`
+
+`acknowledge_first()` подтверждает нажатие в Telegram, затем `run_button_task()` ставит работу в очередь пользователя. Действия одного пользователя выполняются последовательно.
 
 ### `core/callbacks.py`
 
@@ -236,7 +255,6 @@ mindmap
 - `import time`
 
 **Функции и классы:**
-- `linkedin_auth_animation()`
 - `human_sleep()`
 - `human_type()`
 - `human_mouse_wiggle()`
@@ -277,6 +295,14 @@ mindmap
 - `ensure_linkedin_session()`
 - `ensure_authenticated()`
 - `run_linkedin_job_search()`
+
+### `core/loading.py`
+
+`loading_frame()` формирует заголовок, строку с движущейся точкой и временем, а также текст текущего этапа. `Loading.update()` сохраняет последние счётчики. Отдельный поток обновляет одно сообщение с его кнопками каждые 1,5 секунды, после первой минуты — каждые 3 секунды. При ответе Telegram 429 индикатор учитывает `retry_after`.
+
+`Loading.browser_slot()` показывает ожидание занятого браузера и проверяет сигнал остановки. Перед выводом результата `Loading` дожидается последнего обновления. Временный статус удаляется, а сообщение с кнопкой остановки остаётся для предпросмотра или итога.
+
+Общий индикатор используется при входе в LinkedIn, поиске HR, расширении сети, отправке приглашений и сообщений, а также при ручном поиске вакансий. При автопоиске вакансий индикатор отключён.
 
 ### `core/locator_watchdog.py`
 
@@ -396,6 +422,7 @@ mindmap
 
 **Импорты:**
 - `from core.db import get_site`
+- `from core.loading import Loading, loading_frame`
 - `from dataclasses import dataclass`
 - `from HR.outreach_config import DAILY_MESSAGE_LIMIT, MAX_TEMPLATE_LENGTH, ROLLING_WINDOW_HOURS`
 - `from core.notifications import info_keyboard, send_info`
@@ -413,7 +440,6 @@ mindmap
 - `OutreachFlow._on_start()`
 - `OutreachFlow._ask_template()`
 - `OutreachFlow._on_template()`
-- `OutreachFlow._scan_animation()`
 - `OutreachFlow._scan()`
 - `OutreachFlow._build_preview()`
 - `OutreachFlow._confirm_keyboard()`

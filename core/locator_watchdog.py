@@ -8,10 +8,10 @@ from selenium.webdriver.common.by import By
 
 from vacancies.locators import load_locators, save_locators, candidate_list, set_active
 from core.console import log
-from core.driver_utils import init_driver
-from core.linkedin_parser import (
-    apply_cookies, generate_search_urls, has_no_results, read_job_cards, wait_for_job_signal,
-)
+from core.browser_session import browser_sessions
+from core.browser_tab import SearchStopped
+from core.page_guard import SessionBlockedError
+from core.linkedin_parser import generate_search_urls, has_no_results, read_job_cards, wait_for_job_signal
 from core.db import users_table, get_site
 
 
@@ -780,24 +780,16 @@ def _can_read_jobs(driver, locators):
     return True
 
 
-def _check_and_fix_impl(cookies):
-    """Проверяем извлечение данных. Пустая выдача не подтверждает работу селекторов."""
+def _check_and_fix_impl(driver):
+    """Используем уже авторизованную вкладку поиска вакансий."""
     locators = load_locators()
-    driver = None
     try:
-        driver = init_driver()
-        if not apply_cookies(driver, cookies):
-            log("Сессия требует входа. Проверку выполнит основной парсер после авторизации.")
-            return None
-
         test_url = get_test_search_url()
         log(f"Открываю тестовую страницу поиска: {test_url}")
         driver.get(test_url)
-        driver.implicitly_wait(0)
         got_signal = wait_for_job_signal(driver, locators)
         if is_session_invalid(driver):
-            log("LinkedIn запросил вход или проверку. Конфигурация локаторов сохранена без изменений.")
-            return False
+            raise SessionBlockedError("LinkedIn запросил проверку входа.")
         if has_no_results(driver, locators):
             log("Тестовая выдача пуста. Продолжаем поиск без изменения и кэширования локаторов.")
             return None
@@ -823,26 +815,15 @@ def _check_and_fix_impl(cookies):
         save_locators(locators)
         return True
 
+    except (SessionBlockedError, SearchStopped):
+        raise
     except Exception as e:
         log(f"Непредвиденная ошибка проверки локаторов: {e}")
         return False
 
-    finally:
-        if driver is not None:
-            try:
-                driver.quit()
-            except Exception as e:
-                log(f"Ошибка закрытия драйвера: {e}")
 
-
-def check_and_fix_locators(cookies, force=False):
-    """
-    Точка входа для вызова из bot.py.
-    cookies — валидные куки LinkedIn (список dict), уже провалидированные вызывающим кодом.
-    force=True — игнорирует TTL-кэш (используется при ручном запуске из CLI).
-
-    Возвращает bool: можно ли безопасно запускать парсинг дальше.
-    """
+def check_and_fix_locators(driver, force=False):
+    """Проверяем локаторы в переданной вкладке. Закрывает её владелец."""
     global _last_check_ts
 
     now = time.time()
@@ -850,7 +831,7 @@ def check_and_fix_locators(cookies, force=False):
         log(f"Карточки успешно проверены {int(now - _last_check_ts)} сек назад.")
         return True
 
-    ok = _check_and_fix_impl(cookies)
+    ok = _check_and_fix_impl(driver)
     _last_check_ts = time.time() if ok else 0.0
     return ok is not False
 
@@ -877,5 +858,9 @@ if __name__ == "__main__":
         log(f"У пользователя {arg_tg_id} нет валидной сессии LinkedIn (нет cookies/не авторизован).")
         sys.exit(1)
 
-    result_ok = check_and_fix_locators(site["cookies"], force=True)
-    log(f"Результат проверки: {'OK' if result_ok else 'FAIL'}")
+    try:
+        with browser_sessions.tab(arg_tg_id) as tab:
+            result_ok = check_and_fix_locators(tab, force=True)
+        log(f"Результат проверки: {'OK' if result_ok else 'FAIL'}")
+    finally:
+        browser_sessions.close()

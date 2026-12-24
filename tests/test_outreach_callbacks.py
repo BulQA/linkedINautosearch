@@ -1,5 +1,5 @@
 import threading
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 from selenium.common.exceptions import NoSuchWindowException
@@ -10,6 +10,7 @@ from HR import outreach_callbacks, outreach_db
 from HR import outreach_service as service
 from HR.outreach_callbacks import CB_CANCEL_TEMPLATE, CB_STOP, TEMPLATE_PROMPT, Draft, OutreachFlow
 from HR.outreach_models import Contact
+from core import loading
 from core.notifications import CB_DISMISS_INFO
 
 
@@ -33,7 +34,7 @@ def start_outreach(monkeypatch):
     driver_factory.assert_not_called()
 
 
-def test_start_shows_history_then_separately_asks_for_template_with_empty_cache(start_outreach):
+def test_start_shows_pending_rechecks_then_separately_asks_for_template(start_outreach):
     flow, bot, call = start_outreach
     sent = Contact("Sent", "https://linkedin.com/in/sent")
     outreach_db.record_outreach(42, sent, service.STATUS_SENT, verified=True)
@@ -53,7 +54,7 @@ def test_start_shows_history_then_separately_asks_for_template_with_empty_cache(
         "├ Отправили сообщений: 1\n"
         "├ Ранее обнаружена переписка: 1\n"
         "└ Ошибок проверки: 2\n\n"
-        "✅ Доступно для рассылки: 0",
+        "📨 Максимум отправок после проверки: 2",
     )
     assert_only_ok(history)
     assert prompt.args == (10, TEMPLATE_PROMPT)
@@ -101,20 +102,33 @@ def test_start_without_recent_verified_sends_only_asks_for_template(start_outrea
 
 
 @pytest.mark.parametrize("reason", [None, service.STOP_BY_USER, service.STOP_BLOCKED])
-def test_summary_replaces_stop_with_only_ok(reason):
+def test_summary_replaces_stop_with_only_ok(reason, monkeypatch):
+    monkeypatch.setattr(loading, "FRAME_SECONDS", 0.01)
     bot, sender = Mock(), Mock()
     flow = OutreachFlow(bot, sender, threading.Lock())
-    contact = Contact("HR Test", "https://linkedin.com/in/example")
+    contact = Contact("HR <Test>", "https://linkedin.com/in/example")
+    shown = threading.Event()
+
+    def edit(text, *args, **kwargs):
+        if "Обработано контактов: 9/9" in text:
+            shown.set()
+
+    bot.edit_message_text.side_effect = edit
 
     def campaign(tg_id, candidates, template, stop_event, show_progress, *, confirmed_limit):
         show_progress(9, 9, contact, service.STATUS_SENT)
+        assert shown.wait(2)
         return service.CampaignReport(sent=9, stop_reason=reason)
 
     sender.send_campaign.side_effect = campaign
     sender.remaining_today.return_value = 10
     flow._send(10, 42, Draft("Hi", [contact], 100), 101)
 
-    progress, summary = bot.edit_message_text.call_args_list
+    *updates, summary = bot.edit_message_text.call_args_list
+    progress = updates[-1]
+    assert "HR &lt;Test&gt;" in progress.args[0]
+    assert progress.args[1:] == (10, 101)
+    assert progress.kwargs["parse_mode"] == "HTML"
     assert progress.kwargs["reply_markup"].keyboard[0][0].callback_data == CB_STOP
     assert summary.args[1:] == (10, 101)
     assert "Отправлено: 9" in summary.args[0]
@@ -278,7 +292,7 @@ def test_preview_error_has_no_keyboard():
 
 @pytest.mark.parametrize("scan_fails", [False, True])
 def test_search_animates_one_message_and_stops_before_result(monkeypatch, scan_fails):
-    monkeypatch.setattr(outreach_callbacks, "SCAN_FRAME_SECONDS", 0.01)
+    monkeypatch.setattr(loading, "FRAME_SECONDS", 0.01)
     bot, scanner = Mock(), Mock()
     bot.send_message.side_effect = [Mock(message_id=100), Mock(message_id=101)]
     two_edits = threading.Event()
@@ -289,7 +303,8 @@ def test_search_animates_one_message_and_stops_before_result(monkeypatch, scan_f
         if len(workers) >= 2:
             two_edits.set()
 
-    def scan(tg_id):
+    def scan(tg_id, *, stop_event):
+        assert not stop_event.is_set()
         assert two_edits.wait(timeout=2)
         if scan_fails:
             raise RuntimeError("scan failed")
@@ -301,10 +316,12 @@ def test_search_animates_one_message_and_stops_before_result(monkeypatch, scan_f
     flow._scan(10, 42, "Hi")
 
     status, result = bot.send_message.call_args_list
-    assert status.args == (10, outreach_callbacks.SCAN_FRAMES[0])
-    assert not status.kwargs.get("reply_markup")
+    assert status.args == (10, loading.loading_frame(outreach_callbacks.SCAN_TITLE))
+    assert status.kwargs["reply_markup"].keyboard[0][0].callback_data.startswith(loading.STOP_SEARCH)
     edits = bot.edit_message_text.call_args_list
-    assert [call.args[0] for call in edits[:2]] == list(outreach_callbacks.SCAN_FRAMES[1:3])
+    assert [call.args[0] for call in edits[:2]] == [
+        loading.loading_frame(outreach_callbacks.SCAN_TITLE, step=step) for step in (1, 2)
+    ]
     assert all(call.args[1:] == (10, 100) for call in edits)
     assert all(not worker.is_alive() for worker in workers)
     bot.delete_message.assert_called_once()
@@ -318,7 +335,7 @@ def test_search_animates_one_message_and_stops_before_result(monkeypatch, scan_f
 
 
 def test_animation_failure_preserves_scan_result(monkeypatch):
-    monkeypatch.setattr(outreach_callbacks, "SCAN_FRAME_SECONDS", 0.01)
+    monkeypatch.setattr(loading, "FRAME_SECONDS", 0.01)
     bot, scanner = Mock(), Mock()
     bot.send_message.side_effect = [Mock(message_id=100), Mock(message_id=101)]
     attempted = threading.Event()
@@ -327,7 +344,8 @@ def test_animation_failure_preserves_scan_result(monkeypatch):
         attempted.set()
         raise ConnectionResetError()
 
-    def scan(tg_id):
+    def scan(tg_id, *, stop_event):
+        assert not stop_event.is_set()
         assert attempted.wait(timeout=2)
         return service.ScanResult(1, [Contact("First", "https://linkedin.com/in/first")])
 
@@ -355,7 +373,7 @@ def test_temporary_status_failure_does_not_hide_scan_result(step):
 
     OutreachFlow(bot, scanner, threading.Lock())._scan(10, 42, "Hi")
 
-    scanner.find_candidates.assert_called_once_with(42)
+    scanner.find_candidates.assert_called_once_with(42, stop_event=ANY)
     assert "Результаты последней проверки" in bot.send_message.call_args.args[1]
     assert_only_ok(bot.send_message.call_args)
     if step == "create":
@@ -394,7 +412,7 @@ def test_empty_scan_shows_previous_history_without_opening_chats(monkeypatch):
     check = Mock()
     monkeypatch.setattr(service, "get_cached_candidates", lambda _: [])
     monkeypatch.setattr(service, "get_contacted_statuses", lambda _: history)
-    monkeypatch.setattr(service, "collect_connections", lambda _: contacts + [duplicate, excluded])
+    monkeypatch.setattr(service, "collect_connections", lambda _, stop_event: contacts + [duplicate, excluded])
     monkeypatch.setattr(service, "send_message", check)
     monkeypatch.setattr(service, "record_outreach", Mock())
     bot = Mock()
@@ -416,7 +434,7 @@ def test_empty_scan_shows_previous_history_without_opening_chats(monkeypatch):
 def test_check_outcomes_appear_only_after_confirmation(monkeypatch):
     contacts = [Contact(f"HR {i}", f"https://linkedin.com/in/{i}") for i in range(4)]
     scanner = service.OutreachService(Mock(), Mock(), Mock(), Mock())
-    monkeypatch.setattr(service, "collect_connections", lambda _: contacts)
+    monkeypatch.setattr(service, "collect_connections", lambda _, stop_event: contacts)
     send = Mock(side_effect=[
         False, service.ConversationCheckError("unreadable"), True, service.MessageSendError("error"),
     ])
@@ -439,6 +457,7 @@ def test_check_outcomes_appear_only_after_confirmation(monkeypatch):
         assert "Уже есть переписка: 1" in summary
         assert "Ошибок проверки: 1" in summary
         assert "Ошибок отправки: 1" in summary
+        assert "В очереди на повтор после ошибок: 2" in summary
         assert "После рассылки доступно <b>19</b>" in summary
         assert_only_ok(bot.edit_message_text.call_args)
 

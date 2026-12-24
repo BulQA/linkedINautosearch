@@ -1,0 +1,122 @@
+<!doctype html>
+<meta charset="utf-8">
+<body>
+<script>
+// Все переходы и кнопки работают только с DOM локальной страницы.
+const people = '/search/results/people/?connectionOf=%5B%22ACoSource%22%5D&network=%5B%22F%22%2C%22S%22%5D';
+const nextPeople = people.replace('%5B%22ACoSource%22%5D', '%22ACoSource%22') + '&page=2';
+const otherPeople = people.replace('ACoSource', 'ACoOther');
+const events = [];
+function render(path) {
+    history.replaceState(null, '', path);
+    if (path.startsWith('/mynetwork/')) {
+        document.body.innerHTML = '<main><ul>' +
+          '<li><a href="https://www.linkedin.com/in/developer/">Developer</a><p>QA Engineer</p></li>' +
+          '<li><a href="https://www.linkedin.com/in/source/">Source Example</a><p>HR Manager</p></li>' +
+          '</ul></main>';
+    } else if (path.startsWith('/in/source') || path.startsWith('/in/other')) {
+        const other = path.startsWith('/in/other');
+        const network = other ? otherPeople : people;
+        document.body.innerHTML = '<div><div><div></div><div><div></div><div><div><main>' +
+          '<div><div><section><div><div><div></div><div><div><div><section><div><div>' +
+          '<div></div><div><div></div><div><a href="' + network + '"><p>500+ контактов</p></a></div>';
+        document.querySelector('a').onclick = event => {
+            event.preventDefault();
+            events.push(other ? 'open other' : 'open network');
+            render(network);
+        };
+    } else if (path === otherPeople) {
+        document.body.innerHTML = '<main>' + card(2, 'IT Recruiter') +
+            card(6, 'HR Manager') + card(7, 'Recruiter') + card(8, 'Recruiter') + '</main>';
+    } else if (path.startsWith('/search/results/people/')) {
+        if (path.includes('page=2')) {
+            document.body.innerHTML = '<main>' + card(5, 'HR Specialist') + '</main>';
+        } else {
+            document.body.innerHTML = '<main>' + card(1, 'HR Director', '1-й') +
+                card(2, 'IT Recruiter') + card(3, 'Developer') + card(4, 'HR', '2-й', 'В ожидании') +
+                '<button aria-label="Далее" onclick="render(nextPeople)">Далее</button></main>';
+        }
+        // На первой странице часть кнопок уже есть, на второй сначала нет ни одной.
+        const id = path.includes('page=2') ? 5 : 2;
+        const button = document.querySelector('#SearchResultsACoExample' + id + ' button');
+        const container = button.parentElement;
+        button.remove();
+        setTimeout(() => container.append(button), 450);
+    } else throw new Error('unexpected route');
+}
+function card(id, job, degree = '2-й', action = 'Установить контакт') {
+    return '<div componentkey="outer"><div><figure></figure><div>' +
+        '<p><span role="link">Test Person ' + id + '</span><span><span> • ' + degree + '</span></span></p>' +
+        '<div><p><span>' + job + '</span></p></div><div><p><span>Россия</span></p></div></div>' +
+        '<div><div id="SearchResultsACoExample' + id + '"><div><button role="link" ' +
+        'componentkey="ConnectButtonstate:invitation:urn:li:member:' + id + '_connect" ' +
+        'aria-label="Пригласить участника Test Person ' + id + ' установить контакт" ' +
+        'onclick="connect(this,' + id + ')">' + action + '</button></div></div></div></div>' +
+        '<div componentkey="SearchResultssnippet_ACoExample' + id + '"></div>' +
+        '<div><p><span role="link">Another HR</span> и ещё 91 общий контакт</p></div></div>';
+}
+function connect(button, id) {
+    events.push('click ' + id);
+    if (id === 2 || id === 8) {
+        button.innerText = 'В ожидании';
+        return;
+    }
+    // В LinkedIn карточки остаются в main, окно и уведомления живут в Shadow DOM.
+    let outlet = document.body;
+    if (window.useShadow) {
+        const host = document.createElement('div');
+        document.body.append(host);
+        outlet = host.attachShadow({mode: 'open'});
+    }
+    if (id === 7) {
+        const blocked = document.createElement('div');
+        blocked.setAttribute('role', 'dialog');
+        blocked.innerText = 'Чтобы установить контакт, укажите адрес электронной почты.';
+        outlet.append(blocked);
+        return;
+    }
+    // Окно может появиться в отдельном контейнере без role=dialog.
+    const dialog = document.createElement('div');
+    if (window.useShadow) {
+        dialog.className = 'artdeco-modal';
+        dialog.setAttribute('role', 'dialog');
+    } else if (id === 6) dialog.setAttribute('role', 'alertdialog');
+    dialog.innerHTML = '<header><h2>Добавить заметку в приглашение?</h2>' +
+        '<button aria-label="Закрыть">×</button></header>' +
+        '<p>Персонализируйте свое приглашение участнику <strong>Test Person ' + id + '</strong>, ' +
+        'добавив в него заметку. Участники LinkedIn чаще принимают приглашения, которые содержат заметку.</p>' +
+        '<footer><button>Персонализировать</button>' +
+        '<button aria-label="Отправить без заметки" disabled><span>' +
+        (id === 5 || window.useShadow ? 'Отправить&nbsp;без заметки' : '') + '</span></button></footer>';
+    if (window.useShadow) {
+        dialog.insertAdjacentHTML('afterbegin', '<span>Контент диалогового окна&nbsp;– начало.</span>');
+        dialog.insertAdjacentHTML('beforeend', '<span>Контент диалогового окна&nbsp;– окончание.</span>');
+    }
+    dialog.querySelector('header button').onclick = () => events.push('wrong close');
+    dialog.querySelector('footer button').onclick = () => events.push('wrong personalize');
+    const send = dialog.querySelector('footer button:last-child');
+    send.onclick = () => {
+        events.push('send ' + id);
+        setTimeout(() => {
+            dialog.remove();
+            if (id === 5 && window.useShadow) {
+                button.setAttribute('componentkey', 'ConnectButtonstate:invitation:urn:li:member:' + id + '_pending');
+                button.setAttribute('aria-label', 'На рассмотрении – нажмите, чтобы отозвать приглашение, ' +
+                    'отправленное участнику Test Person ' + id);
+                button.innerText = 'На рассмотрении';
+            } else if (id === 5) {
+                button.removeAttribute('componentkey');
+                button.innerText = 'В ожидании ответа';
+            } else {
+                const alert = document.createElement('div');
+                alert.setAttribute('aria-live', 'polite');
+                alert.innerText = 'Приглашение отправлено участнику Test Person ' + id + '.';
+                outlet.append(alert);
+            }
+        }, 450);
+    };
+    setTimeout(() => outlet.append(dialog), 100);
+    setTimeout(() => { send.disabled = false; }, 550);
+}
+</script>
+</body>

@@ -24,6 +24,7 @@ import time
 
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from core.button_tasks import acknowledge_first
 from core.console import log
 from core.notifications import send_info
 
@@ -115,12 +116,12 @@ class JobViewer:
                 "job_close",
             )
         )
+        @acknowledge_first(self.bot)
         def viewer_nav(call):
 
             tg_id = call.from_user.id
             chat_id = call.message.chat.id
 
-            self.bot.answer_callback_query(call.id)
             data = self.sessions.get(tg_id)
 
             if not data or data["msg_id"] != call.message.message_id or call.data == "job_pos":

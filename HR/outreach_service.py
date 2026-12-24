@@ -2,13 +2,14 @@
 
 import threading
 import time
-from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Callable, Optional
 
 from HR.connections_parser import collect_connections
+from core.browser_session import browser_sessions
+from core.browser_tab import SearchStopped
 from core.console import log
-from core.driver_utils import init_driver, open_authenticated_browser
+from core.driver_utils import authenticated_browser
 from HR.hr_filter import HrContactFilter
 from core.linkedin_parser import ensure_authenticated
 from vacancies.locators import load_locators
@@ -75,11 +76,13 @@ class OutreachService:
     def __init__(
             self,
             hr_filter: HrContactFilter,
-            driver_factory: Callable = init_driver,
+            driver_factory: Callable | None = None,
             authenticate: Callable = ensure_authenticated,
             locators_loader: Callable = load_locators,
+            *, sessions=browser_sessions,
     ):
         self._filter = hr_filter
+        self._sessions = sessions
         self._driver_factory = driver_factory
         self._authenticate = authenticate
         self._locators_loader = locators_loader
@@ -109,14 +112,19 @@ class OutreachService:
             remaining=remaining,
         )
 
-    def find_candidates(self, tg_id: int) -> ScanResult:
+    def find_candidates(self, tg_id: int, *, stop_event=None) -> ScanResult:
         """Подготовить очередь по контактам и журналу, не открывая диалоги."""
         candidates = get_cached_candidates(tg_id)
         if candidates:
             return ScanResult(total_connections=None, candidates=candidates)
 
-        with self._browser(tg_id) as driver:
-            connections = collect_connections(driver)
+        try:
+            with self._browser(tg_id, stop_event=stop_event) as driver:
+                connections = collect_connections(driver, stop_event=stop_event)
+        except SearchStopped:
+            return ScanResult(total_connections=None, candidates=[])
+        if stop_event and stop_event.is_set():
+            return ScanResult(total_connections=None, candidates=[])
 
         history = get_contacted_statuses(tg_id)
         previously_sent = previous_conversations = 0
@@ -232,13 +240,7 @@ class OutreachService:
         )
         return STATUS_SENT
 
-    @contextmanager
-    def _browser(self, tg_id: int):
-        driver, _ = open_authenticated_browser(self._driver_factory, self._authenticate, tg_id)
-        try:
-            yield driver
-        finally:
-            try:
-                driver.quit()
-            except Exception as error:
-                log(f"Ошибка закрытия драйвера: {error}")
+    def _browser(self, tg_id: int, *, stop_event=None):
+        if self._driver_factory is None:
+            return self._sessions.tab(tg_id, stop_event=stop_event)
+        return authenticated_browser(self._driver_factory, self._authenticate, tg_id)

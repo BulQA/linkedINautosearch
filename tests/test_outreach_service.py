@@ -47,7 +47,7 @@ def test_summary_uses_recent_messages_and_unique_unresolved_profiles(monkeypatch
         assert service.recent_summary(42) == outreach_service.OutreachSummary(
             sent=1, previous_conversations=1, check_errors=1, available=1, remaining=1,
         )
-        assert {c.full_name for c in outreach_db.get_cached_candidates(42)} == {"resolved", "pending"}
+        assert {c.full_name for c in outreach_db.get_cached_candidates(42)} == {"resolved", "pending", "error"}
         clock.time.return_value += outreach_service.ROLLING_WINDOW_SECONDS + 1
         assert service.recent_summary(42) is None
 
@@ -67,7 +67,8 @@ def test_send_error_does_not_count_as_a_check_error(monkeypatch):
         assert service._deliver(None, {}, 42, failed, "Hi") == outreach_db.STATUS_SEND_FAILED
         summary = service.recent_summary(42)
         assert summary.sent == 1
-        assert summary.check_errors == summary.available == 0
+        assert summary.check_errors == 0
+        assert summary.available == 1
 
 
 def test_quota_recovers_per_send_after_24_hours_not_at_midnight(monkeypatch):
@@ -259,6 +260,35 @@ def test_one_pass_skips_existing_and_unreadable_chats_and_keeps_unvisited_contac
         )
         assert service.remaining_today(42) == 18
         assert service.recent_summary(42).check_errors == 1
-        assert service.find_candidates(42).candidates == [contacts[5]]
+        assert service.find_candidates(42).candidates == [contacts[5], contacts[2], contacts[3]]
         collect.assert_called_once()
         assert f"[OutreachService._deliver] Пропущен {contacts[2].profile_url}\n" in capsys.readouterr().out
+
+
+def test_next_campaign_rechecks_failed_profiles_once_and_uses_new_template(monkeypatch):
+    service = outreach_service.OutreachService(Mock(), Mock(), Mock(), Mock())
+    contacts = [Contact(f"HR{i} Example", f"https://linkedin.com/in/test-{i}") for i in range(3)]
+    send = Mock(side_effect=[
+        outreach_service.ConversationCheckError("timeout"),
+        outreach_service.MessageSendError("no confirmation"),
+        outreach_service.MessageSendError("not sent"),
+        True, False, outreach_service.MessageSendError("not sent again"),
+    ])
+    monkeypatch.setattr(outreach_service, "send_message", send)
+    monkeypatch.setattr(outreach_service, "collect_connections", Mock(side_effect=AssertionError("scan")))
+    with TinyDB(storage=MemoryStorage) as db:
+        monkeypatch.setattr(outreach_db, "outreach_table", db.table("outreach_log"))
+        outreach_db.save_candidates(42, contacts)
+        first = service.send_campaign(42, contacts, "First", threading.Event())
+        assert first == outreach_service.CampaignReport(check_errors=1, failed=2)
+        assert send.call_count == 3
+        assert service.remaining_today(42) == outreach_service.DAILY_MESSAGE_LIMIT
+
+        retry = service.find_candidates(42)
+        assert retry.candidates == contacts
+        assert send.call_count == 3
+        second = service.send_campaign(42, retry.candidates, "New {first_name}", threading.Event())
+        assert [call.args[3] for call in send.call_args_list[3:]] == ["New HR0", "New HR1", "New HR2"]
+        assert second == outreach_service.CampaignReport(sent=1, skipped_existing_conversation=1, failed=1)
+        assert service.find_candidates(42).candidates == contacts[2:]
+        assert service.remaining_today(42) == outreach_service.DAILY_MESSAGE_LIMIT - 1
